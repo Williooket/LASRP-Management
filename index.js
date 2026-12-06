@@ -1,0 +1,3733 @@
+/**
+ * Los Angeles State Roleplay (LASRP) - Session Bot (single file, Components V2)
+ * Requires: discord.js ^14.22.1, dotenv
+ */
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env'), override: true });
+
+const fs = require('fs');
+const { randomBytes } = require('crypto');
+const {
+  ActionRowBuilder,
+  AuditLogEvent,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
+  Client,
+  ContainerBuilder,
+  GatewayIntentBits,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
+  MessageFlags,
+  ModalBuilder,
+  Partials,
+  PermissionFlagsBits,
+  SectionBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
+  SlashCommandBuilder,
+  TextDisplayBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  ThumbnailBuilder,
+} = require('discord.js');
+
+/* ================================================================== */
+/* CONFIG                                                              */
+/* ================================================================== */
+
+const required = [
+  'DISCORD_TOKEN',
+  'GUILD_ID',
+  'ERLC_SERVER_KEY',
+  'SESSION_CHANNEL_ID',
+  'SESSION_PING_ROLE_ID',
+  'MODERATING_ROLE_ID',
+  'ON_BREAK_ROLE_ID',
+];
+const missing = required.filter((k) => !process.env[k] || !process.env[k].trim());
+if (missing.length) {
+  console.error(`\nMissing values in .env: ${missing.join(', ')}\n`);
+  process.exit(1);
+}
+
+const env = (k, d = '') => (process.env[k] ?? d).trim();
+const csv = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
+
+const cfg = {
+  token: env('DISCORD_TOKEN'),
+  guildId: env('GUILD_ID'),
+  // strip any quotes / stray whitespace that sometimes come along when pasting the key
+  erlcKey: env('ERLC_SERVER_KEY').replace(/^["']|["']$/g, '').replace(/\s+/g, ''),
+  channelId: env('SESSION_CHANNEL_ID'),
+  managerRoleIds: env('SESSION_MANAGER_ROLE_IDS')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+  mgmtRoleIds: env('MGMT_ROLE_IDS')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean),
+  // Roles allowed to use /erlc-command (comma separated role IDs). Empty = nobody can use it.
+  erlcCommandRoleIds: csv(env('ERLC_COMMAND_ROLE_IDS')),
+  // one or more role IDs separated by commas; only the digits are kept, so a pasted <@&id>, quotes or spaces still work
+  pingRoleIds: [...new Set(env('SESSION_PING_ROLE_ID').match(/\d{17,20}/g) || [])],
+  pingRoleId: (env('SESSION_PING_ROLE_ID').match(/\d{17,20}/) || [''])[0],
+  moderatingRoleId: env('MODERATING_ROLE_ID'),
+  onBreakRoleId: env('ON_BREAK_ROLE_ID'),
+  color: parseInt(env('EMBED_COLOR', '#092b6d').replace('#', ''), 16) || 0x092b6d,
+  bannerUrl: env('BANNER_URL'),
+  footerUrl: env('FOOTER_URL'),
+  // Text footer shown at the bottom of infraction / promotion cards and DMs.
+  // Set FOOTER_TEXT= (empty) in .env to hide it. Defaults to the server name.
+  footerText:
+    process.env.FOOTER_TEXT !== undefined ? env('FOOTER_TEXT') : env('SERVER_NAME', 'Los Angeles State Roleplay'),
+  serverName: env('SERVER_NAME', 'Los Angeles State Roleplay'),
+  serverOwner: env('SERVER_OWNER'),
+  serverCode: env('SERVER_CODE'),
+  intervalMs: Math.max(10, parseInt(env('UPDATE_INTERVAL_SECONDS', '30'), 10) || 30) * 1000,
+  voteThreshold: Math.max(1, parseInt(env('VOTE_THRESHOLD', '10'), 10) || 10),
+  infractionChannelId: env('INFRACTION_CHANNEL_ID'),
+  promotionChannelId: env('PROMOTION_CHANNEL_ID'),
+  infractionBannerUrl: env('INFRACTION_BANNER_URL'),
+  promotionBannerUrl: env('PROMOTION_BANNER_URL'),
+  // Image strip at the bottom of infraction / promotion cards. Falls back to FOOTER_URL.
+  infractionFooterUrl: env('INFRACTION_FOOTER_URL') || env('FOOTER_URL'),
+  promotionFooterUrl: env('PROMOTION_FOOTER_URL') || env('FOOTER_URL'),
+  proofMinutes: Math.max(1, parseInt(env('PROOF_DEADLINE_MINUTES', '60'), 10) || 60),
+  dmEnabled: env('DM_ON_ISSUE', 'true').toLowerCase() !== 'false',
+
+  // ---- verification (the only setting: where /background-check gets logged, optional) ----
+  bgLogChannelId: env('BGCHECK_LOG_CHANNEL_ID'),
+
+  // ---- in-game logs (leave a channel ID blank to turn that log off) ----
+  commandLogChannelId: env('COMMAND_LOG_CHANNEL_ID'),
+  kickBanLogChannelId: env('KICKBAN_LOG_CHANNEL_ID'),
+  killLogChannelId: env('KILL_LOG_CHANNEL_ID'),
+  joinLeaveLogChannelId: env('JOINLEAVE_LOG_CHANNEL_ID'),
+  logPollMs: Math.max(5, parseInt(env('LOG_POLL_SECONDS', '10'), 10) || 10) * 1000,
+
+};
+
+// Shows which ER:LC key the bot actually loaded (first/last 4 characters only)
+console.log(
+  `[config] ERLC key loaded: ${cfg.erlcKey.slice(0, 4)}...${cfg.erlcKey.slice(-4)} (length ${cfg.erlcKey.length})`,
+);
+
+/* ================================================================== */
+/* STATE (saved to data/state.json so it survives restarts)            */
+/* ================================================================== */
+
+// session: { channelId, messageId, status: 'online'|'low'|'full'|'offline', startedAt }
+// vote:    { channelId, messageId, needed, voters: [userId], open }
+const STATE_FILE = path.join(__dirname, 'data', 'state.json');
+const state = {
+  session: null,
+  vote: null,
+  cases: [],
+  logs: { seeded: false, seen: [] },
+  verify: { links: {}, pending: {}, roles: {} },
+};
+
+function loadState() {
+  try {
+    Object.assign(state, JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')));
+  } catch {
+    /* first run */
+  }
+}
+
+function save() {
+  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+}
+
+/* ================================================================== */
+/* ER:LC API                                                           */
+/* ================================================================== */
+
+const ERLC_BASE = 'https://api.erlc.gg/v2';
+const ownerCache = new Map();
+
+// GET https://api.erlc.gg/v2/server?<Include flags>
+async function erlcGet(query = '') {
+  const res = await fetch(`${ERLC_BASE}/server${query}`, {
+    headers: { 'server-key': cfg.erlcKey },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    const raw = await res.text().catch(() => '');
+    let body = {};
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      /* not json */
+    }
+    const err = new Error(`ER:LC responded ${res.status}${body.code ? ` (code ${body.code})` : ''} ${raw.slice(0, 160)}`);
+    err.status = res.status;
+    err.code = body.code;
+    throw err;
+  }
+  return res.json();
+}
+
+// POST https://api.erlc.gg/v2/server/command  -> runs a command in the private server
+async function erlcCommand(command) {
+  const res = await fetch(`${ERLC_BASE}/server/command`, {
+    method: 'POST',
+    headers: { 'server-key': cfg.erlcKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    const raw = await res.text().catch(() => '');
+    let body = {};
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      /* not json */
+    }
+    const err = new Error(`ER:LC responded ${res.status}${body.code ? ` (code ${body.code})` : ''} ${raw.slice(0, 160)}`);
+    err.status = res.status;
+    err.code = body.code;
+    throw err;
+  }
+  return true;
+}
+
+// Short, human-friendly reason for failed API calls
+function erlcHint(err) {
+  const detail = err?.code ? ` (ER:LC code ${err.code})` : '';
+  if (err?.code === 2002 || err?.code === 2001 || err?.code === 2000) {
+    return `The ER:LC server key was rejected${detail}. Copy a fresh key in-game and update ERLC_SERVER_KEY.`;
+  }
+  if (err?.status === 403) {
+    return `ER:LC refused the request${detail}. Check the bot console for the full response.`;
+  }
+  if (err?.status === 429 || err?.code === 4001) return 'ER:LC rate limit reached. Try again in a few seconds.';
+  if (err?.code === 3002 || err?.status === 422) return 'The server looks offline or empty right now.';
+  return `I could not reach the ER:LC API${detail}. Check the bot console for details.`;
+}
+
+async function robloxName(userId) {
+  if (ownerCache.has(userId)) return ownerCache.get(userId);
+  try {
+    const res = await fetch(`https://users.roblox.com/v1/users/${userId}`, {
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) throw new Error(res.status);
+    const { name } = await res.json();
+    ownerCache.set(userId, name);
+    return name;
+  } catch {
+    return String(userId);
+  }
+}
+
+// Panel data: name, owner, code, players, queue
+async function getServerStatus() {
+  const server = await erlcGet('?Queue=true');
+  return {
+    name: server.Name || cfg.serverName,
+    owner: cfg.serverOwner || (await robloxName(server.OwnerId)),
+    code: cfg.serverCode || server.JoinKey || 'N/A',
+    players: Number(server.CurrentPlayers) || 0,
+    maxPlayers: Number(server.MaxPlayers) || 0,
+    queue: Array.isArray(server.Queue) ? server.Queue.length : 0,
+  };
+}
+
+/* ---------------- players + staff (ONE request, cached 10s) ---------------- */
+
+let fullCache = { at: 0, data: null };
+
+function parsePl(v) {
+  const [name, id] = String(v ?? '').split(':');
+  return { name: name || 'Unknown', id: Number(id) || null };
+}
+
+// ONE request gives players, staff and all the logs. Cached so commands + the log watcher share it.
+async function getFull(maxAgeMs = 10_000) {
+  if (fullCache.data && Date.now() - fullCache.at < maxAgeMs) return fullCache.data;
+
+  const raw = await erlcGet('?Players=true&Staff=true&JoinLogs=true&KillLogs=true&CommandLogs=true');
+  const ids = (v) => {
+    if (!v) return new Set();
+    if (Array.isArray(v)) return new Set(v.map(String));
+    return new Set(Object.keys(v));
+  };
+
+  const players = (Array.isArray(raw.Players) ? raw.Players : []).map((p) => {
+    const [name, id] = String(p.Player).split(':');
+    const loc = p.Location;
+    const pos =
+      loc && Number.isFinite(Number(loc.LocationX)) && Number.isFinite(Number(loc.LocationZ))
+        ? { x: Number(loc.LocationX), z: Number(loc.LocationZ) }
+        : null;
+    return {
+      name,
+      id: Number(id) || null,
+      permission: p.Permission || 'Normal',
+      team: p.Team || 'Unknown',
+      callsign: p.Callsign || null,
+      pos,
+    };
+  });
+
+  const staff = {
+    ownerId: String(raw.OwnerId ?? ''),
+    coOwners: ids(raw.CoOwnerIds),
+    admins: ids(raw.Staff?.Admins),
+    mods: ids(raw.Staff?.Mods),
+    helpers: ids(raw.Staff?.Helpers),
+  };
+
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const logs = {
+    join: arr(raw.JoinLogs).map((e) => ({ join: !!e.Join, ts: Number(e.Timestamp) || 0, player: parsePl(e.Player) })),
+    kill: arr(raw.KillLogs).map((e) => ({
+      ts: Number(e.Timestamp) || 0,
+      killer: parsePl(e.Killer),
+      killed: parsePl(e.Killed),
+    })),
+    command: arr(raw.CommandLogs).map((e) => ({
+      ts: Number(e.Timestamp) || 0,
+      player: parsePl(e.Player),
+      command: String(e.Command ?? ''),
+    })),
+  };
+
+  fullCache = { at: Date.now(), data: { players, staff, logs } };
+  return fullCache.data;
+}
+
+const getPlayers = async () => (await getFull()).players;
+
+function rankFor(userId, inGame, staff) {
+  const id = String(userId);
+  const perm = inGame?.permission;
+  if (staff?.ownerId === id || perm === 'Server Owner') return 'Server Owner';
+  if (staff?.coOwners.has(id) || perm === 'Server Co-Owner') return 'Server Co-Owner';
+  if (staff?.admins.has(id) || perm === 'Server Administrator') return 'Server Administrator';
+  if (staff?.mods.has(id) || perm === 'Server Moderator') return 'Server Moderator';
+  if (staff?.helpers.has(id) || perm === 'Server Helper') return 'Server Helper';
+  return 'Member';
+}
+
+const RANK_BADGE = {
+  'Server Owner': ' · Owner',
+  'Server Co-Owner': ' · Co-Owner',
+  'Server Administrator': ' · Administrator',
+  'Server Moderator': ' · Moderator',
+  'Server Helper': ' · Helper',
+};
+
+/* ---------------- Roblox lookups ---------------- */
+
+async function robloxLookup(username) {
+  const res = await fetch('https://users.roblox.com/v1/usernames/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ usernames: [username], excludeBannedUsers: false }),
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (!res.ok) throw new Error(`Roblox lookup ${res.status}`);
+  const { data } = await res.json();
+  const u = data?.[0];
+  return u ? { id: u.id, name: u.name, displayName: u.displayName } : null;
+}
+
+async function robloxAvatar(userId) {
+  try {
+    const res = await fetch(
+      `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${userId}&size=420x420&format=Png&isCircular=false`,
+      { signal: AbortSignal.timeout(8_000) },
+    );
+    const { data } = await res.json();
+    return data?.[0]?.imageUrl || null;
+  } catch {
+    return null;
+  }
+}
+
+/* ================================================================== */
+/* UI  (everything is Components V2)                                   */
+/* ================================================================== */
+
+const STATUS = {
+  online: { label: 'Online', style: ButtonStyle.Success },
+  low: { label: 'Low', style: ButtonStyle.Primary },
+  full: { label: 'Full', style: ButtonStyle.Danger },
+  offline: { label: 'Offline', style: ButtonStyle.Secondary },
+};
+
+const divider = (big = false) =>
+  new SeparatorBuilder()
+    .setDivider(true)
+    .setSpacing(big ? SeparatorSpacingSize.Large : SeparatorSpacingSize.Small);
+const text = (c) => new TextDisplayBuilder().setContent(c);
+const gallery = (url) =>
+  new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(url));
+
+// container with the banner on top
+function shell(color = cfg.color, banner = cfg.bannerUrl) {
+  const c = new ContainerBuilder().setAccentColor(color);
+  if (banner) c.addMediaGalleryComponents(gallery(banner)).addSeparatorComponents(divider());
+  return c;
+}
+
+// adds the footer strip at the bottom
+function withFooter(c) {
+  if (cfg.footerUrl) c.addSeparatorComponents(divider()).addMediaGalleryComponents(gallery(cfg.footerUrl));
+  return c;
+}
+
+const pingText = () => text(`<@&${cfg.pingRoleId}>`);
+
+// The role ping is its own normal message. Pings inside the panel were lost when the 30s refresh edited it.
+// Returns '' when the ping went out, otherwise a short explanation for the staff member.
+async function sendPing(channel) {
+  const ids = cfg.pingRoleIds;
+  if (!ids.length) {
+    return ` I could not ping: SESSION_PING_ROLE_ID in .env has no role ID (it is "${env('SESSION_PING_ROLE_ID')}"). Right-click the role -> Copy Role ID.`;
+  }
+
+  const guild = channel.guild;
+  const problems = [];
+  const roles = [];
+  for (const id of ids) {
+    const role = guild.roles.cache.get(id) || (await guild.roles.fetch(id).catch(() => null));
+    if (role) roles.push(role);
+    else problems.push(`no role with ID \`${id}\` exists in this server (check SESSION_PING_ROLE_ID in .env).`);
+  }
+  if (!roles.length) return ` I could not ping: ${problems.join(' ')}`;
+
+  // a role that is not "mentionable" only notifies people if the bot has Mention Everyone in this channel
+  const canEveryone = channel.permissionsFor(guild.members.me)?.has(PermissionFlagsBits.MentionEveryone);
+
+  try {
+    await channel.send({
+      content: roles.map((r) => `<@&${r.id}>`).join(' '),
+      allowedMentions: { roles: roles.map((r) => r.id) },
+    });
+  } catch (err) {
+    console.error('[ping]', err.code, err.message);
+    return ` I could not send the role ping: ${err.message}`;
+  }
+
+  const silent = roles.filter((r) => !r.mentionable && !canEveryone);
+  if (silent.length) {
+    problems.push(
+      `${silent.map((r) => r.name).join(', ')} did not get notified: not mentionable and I do not have Mention Everyone in ${channel}. Turn on "Allow anyone to @mention this role" in the role settings, or give my role Mention @everyone.`,
+    );
+  }
+  return problems.length ? ` ${problems.join(' ')}` : '';
+}
+
+/* ---------------- live session panel ---------------- */
+
+function buildPanel({ status, data, moderating, onBreak, updatedAt, apiOk }) {
+  const s = STATUS[status] || STATUS.online;
+  const offline = status === 'offline';
+  const dash = '—';
+
+  const name = data?.name ?? cfg.serverName;
+  const owner = data?.owner ?? (cfg.serverOwner || dash);
+  const code = data?.code ?? (cfg.serverCode || dash);
+  const players = offline || !data ? dash : `${data.players}/${data.maxPlayers}`;
+  const queue = offline || !data ? dash : data.queue;
+
+  const info = [
+    '> Our sessions are managed by our **Session Managers** and commence whenever our team is available.',
+    `> **Status:** ${s.label}`,
+    `> **Last Updated:** <t:${updatedAt}:R>`,
+  ];
+  if (!apiOk && !offline) info.push('> Live server data is currently unavailable.');
+
+  const details = [
+    `> **Server Name:** \`${name}\``,
+    `> **Server Owner:** \`${owner}\``,
+    `> **Server Code:** \`${code}\``,
+    '',
+    `> **In-game Players:** \`${players}\``,
+    `> **In-Queue Players:** \`${queue}\``,
+    `> **Currently Moderating:** \`${offline ? dash : moderating}\``,
+    `> **Currently on Break:** \`${offline ? dash : onBreak}\``,
+  ];
+
+  const container = shell()
+    .addTextDisplayComponents(text(info.join('\n')))
+    .addTextDisplayComponents(text(details.join('\n')));
+
+  if (!offline && code && code !== dash && code !== 'N/A') {
+    container.addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setLabel('Join Server')
+          .setStyle(ButtonStyle.Link)
+          .setURL(`https://policeroleplay.community/join?code=${encodeURIComponent(code)}`),
+      ),
+    );
+  }
+
+  return withFooter(container);
+}
+
+/* ---------------- vote ---------------- */
+
+function voteRow(vote, closed = false) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('session_vote')
+      .setLabel(`Vote (${vote.voters.length})`)
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(closed),
+  );
+}
+
+// returns the full components array for a vote message
+function buildVote(vote, closed = false) {
+  const count = vote.voters.length;
+  const reached = count >= vote.needed;
+
+  const desc = closed
+    ? '> This vote has closed.'
+    : `> A session vote has been opened! Press **Vote** below if you would like to play.\n> We need **${vote.needed}** votes to start a session.`;
+
+  const container = shell(closed ? 0x2b2d31 : cfg.color)
+    .addTextDisplayComponents(text(`## ${cfg.serverName} | Session Vote\n${desc}`))
+    .addTextDisplayComponents(
+      text(`> **Votes:** \`${count}/${vote.needed}\`${reached && !closed ? '  (threshold reached)' : ''}`),
+    )
+    .addSeparatorComponents(divider())
+    .addActionRowComponents(voteRow(vote, closed));
+
+  withFooter(container);
+  return [container];
+}
+
+/* ---------------- announcements ---------------- */
+
+function buildAnnounce(kind, data, ping = false) {
+  const code = data?.code && data.code !== 'N/A' ? data.code : cfg.serverCode;
+  const players = data ? `${data.players}/${data.maxPlayers}` : null;
+
+  const map = {
+    low: {
+      color: 0xf1c40f,
+      title: 'Session Low',
+      desc: 'We are running low on players! Hop in and help us fill the server.',
+    },
+    full: {
+      color: 0xe74c3c,
+      title: 'Session Full',
+      desc: 'The server is currently full. Join the queue — spots open up regularly!',
+    },
+    shutdown: {
+      color: 0x2b2d31,
+      title: 'Session Shutdown',
+      desc: `The session has ended. Thank you to everyone who joined **${cfg.serverName}**! See you next time.`,
+    },
+  }[kind];
+
+  const container = shell(map.color).addTextDisplayComponents(
+    text(`## ${map.title}\n> ${map.desc}`),
+  );
+
+  if (kind !== 'shutdown') {
+    const lines = [];
+    if (code) lines.push(`> **Server Code:** \`${code}\``);
+    if (players) lines.push(`> **Players:** \`${players}\``);
+    if (lines.length) container.addTextDisplayComponents(text(lines.join('\n')));
+  }
+
+  withFooter(container);
+  return [container];
+}
+
+/* ---------------- /ingame-players ---------------- */
+
+function buildPlayersView(players) {
+  const container = shell().addTextDisplayComponents(
+    text(
+      `## ${cfg.serverName} | In-game Players\n` +
+        `> **Total Players:** \`${players.length}\``,
+    ),
+  );
+
+  if (!players.length) {
+    container.addSeparatorComponents(divider(false));
+    container.addTextDisplayComponents(text('> There are no players in the server right now.'));
+    return withFooter(container);
+  }
+
+  const byTeam = new Map();
+  for (const p of players) {
+    if (!byTeam.has(p.team)) byTeam.set(p.team, []);
+    byTeam.get(p.team).push(p);
+  }
+  const teams = [...byTeam.entries()].sort((a, b) => b[1].length - a[1].length);
+
+  let budget = 3000; // Discord caps total text in a V2 message, so stay under it
+  let shownTeams = 0;
+
+  for (const [team, list] of teams.slice(0, 8)) {
+    if (budget < 150) break;
+    list.sort((a, b) => a.name.localeCompare(b.name));
+
+    const header = `### ${team} (${list.length})\n`;
+    const cap = Math.min(1200, budget - header.length - 40);
+    let body = '';
+    let shown = 0;
+    for (const p of list) {
+      const line = `\`${p.name}\`${RANK_BADGE[p.permission] ?? ''}\n`;
+      if (body.length + line.length > cap) break;
+      body += line;
+      shown++;
+    }
+    if (shown < list.length) body += `*…and ${list.length - shown} more*`;
+
+    const content = header + body;
+    budget -= content.length;
+    shownTeams++;
+
+    container.addSeparatorComponents(divider(false));
+    container.addTextDisplayComponents(text(content));
+  }
+
+  if (shownTeams < teams.length) {
+    container.addTextDisplayComponents(text(`-# …and ${teams.length - shownTeams} more team(s) not shown`));
+  }
+
+  return withFooter(container);
+}
+
+/* ---------------- /player-view ---------------- */
+
+function buildPlayerView({ user, avatar, players, inGame, rank, note }) {
+  const head = text(`## [${user.displayName} (@${user.name})](https://www.roblox.com/users/${user.id}/profile)`);
+  const ids = text(
+    `> **Roblox Username:** \`${user.name}\`\n` +
+      `> **Display Name:** \`${user.displayName}\`\n` +
+      `> **User ID:** \`${user.id}\``,
+  );
+  const status = text(
+    `> **In Game:** ${players === null ? 'Unknown (API unreachable)' : inGame ? 'Yes' : 'No'}\n` +
+      `> **Team:** ${inGame ? `\`${inGame.team}\`${inGame.callsign ? ` · ${inGame.callsign}` : ''}` : '—'}\n` +
+      `> **Server Rank:** \`${rank}\``,
+  );
+
+  const container = shell();
+  if (avatar) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(head, ids, status)
+        .setThumbnailAccessory(new ThumbnailBuilder().setURL(avatar)),
+    );
+  } else {
+    container.addTextDisplayComponents(head, ids, status);
+  }
+
+  if (note) container.addTextDisplayComponents(text(`-# ${note}`));
+
+  return withFooter(container);
+}
+
+/* ---------------- infractions & promotions (UI) ---------------- */
+
+const INFRACTION_TYPES = ['Notice', 'Warning', 'Strike', 'Suspension', 'Demotion', 'Termination'];
+
+const oneLine = (str, max = 500) =>
+  String(str ?? '')
+    .replace(/\s*\n\s*/g, ' ')
+    .trim()
+    .slice(0, max) || 'N/A';
+
+const unix = (ms) => Math.floor(ms / 1000);
+
+// small notice card (used inside proof threads and revoke DMs)
+function note(title, body, color = cfg.color) {
+  return shell(color, '').addTextDisplayComponents(text(`## ${title}\n> ${body}`));
+}
+
+function avatarSection(container, avatar, ...texts) {
+  if (avatar) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(...texts)
+        .setThumbnailAccessory(new ThumbnailBuilder().setURL(avatar)),
+    );
+  } else {
+    container.addTextDisplayComponents(...texts);
+  }
+}
+
+// "**Label:**\nvalue" blocks separated by a blank line (same layout as the reference)
+const fieldBlock = (pairs) => pairs.map(([label, value]) => `**${label}:**\n${value}`).join('\n\n');
+
+// text footer, editable with FOOTER_TEXT in .env
+const footerLine = (ms) =>
+  text(`-# ${cfg.footerText ? `${cfg.footerText} • ` : ''}<t:${unix(ms)}:f>`);
+
+// image strip + text footer at the bottom of case cards / DMs
+function caseFooter(container, kind, ms) {
+  const url = kind === 'infraction' ? cfg.infractionFooterUrl : cfg.promotionFooterUrl;
+  container.addSeparatorComponents(divider());
+  if (url) container.addMediaGalleryComponents(gallery(url));
+  return container.addTextDisplayComponents(footerLine(ms));
+}
+
+// rank as a role mention when we have the role id, plain text for older cases
+const rankMention = (id, name) => (id ? `<@&${id}>` : name || 'N/A');
+
+const caseUrl = (c, guildId) => `https://discord.com/channels/${guildId}/${c.channelId}/${c.messageId}`;
+
+// full message (components array) for one infraction / promotion
+function buildCaseMessage(c) {
+  const infraction = c.kind === 'infraction';
+  const revoked = c.status === 'revoked';
+  const color = revoked ? 0x2b2d31 : infraction ? 0xc0392b : cfg.color;
+
+  const intro = infraction
+    ? `The High-Ranking Staff Team has issued a staff infraction.${revoked ? ' **[REVOKED]**' : ''}`
+    : `The High-Ranking Staff Team has issued a promotion, congratulations!${revoked ? ' **[REVOKED]**' : ''}`;
+
+  const fields = [
+    ['High Rank Member', `<@${c.issuerId}>`],
+    ['Staff Member', `<@${c.userId}>`],
+  ];
+  if (infraction) {
+    fields.push(['Type', c.type]);
+  } else {
+    if (c.oldRankId || c.oldRank) fields.push(['Previous Rank', rankMention(c.oldRankId, c.oldRank)]);
+    fields.push(['New Rank', rankMention(c.newRankId, c.newRank)]);
+  }
+  fields.push(['Reason', c.reason]);
+  if (infraction) fields.push(['Appealable', c.appealable ? 'Yes' : 'No']);
+  fields.push(['Notes', c.notes || 'N/A']);
+
+  const meta = [`**Case ID:** \`${c.id}\` · **Status:** ${revoked ? 'Revoked' : 'Active'}`];
+  if (infraction && c.proof) {
+    const proof = {
+      pending: `Pending, due <t:${unix(c.proofDue)}:R>`,
+      provided: 'Provided',
+      missing: 'Not provided',
+    }[c.proof];
+    if (proof) meta.push(`**Proof:** ${proof}`);
+  }
+  if (revoked) {
+    meta.push(
+      `**Revoked By:** ${c.revokedBy === 'system' ? 'System (automatic)' : `<@${c.revokedBy}>`}`,
+      `**Revoke Reason:** ${c.revokeReason}`,
+    );
+  }
+
+  const container = shell(color, infraction ? cfg.infractionBannerUrl : cfg.promotionBannerUrl)
+    .addTextDisplayComponents(text(intro))
+    .addSeparatorComponents(divider(true))
+    .addTextDisplayComponents(text(fieldBlock(fields)))
+    .addSeparatorComponents(divider())
+    .addTextDisplayComponents(text(meta.join('\n')))
+    .addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`case_revoke:${c.id}`)
+          .setLabel(revoked ? 'Revoked' : 'Revoke')
+          .setStyle(revoked ? ButtonStyle.Secondary : ButtonStyle.Danger)
+          .setDisabled(revoked),
+      ),
+    )
+    ;
+
+  caseFooter(container, c.kind, c.createdAt);
+
+  return [text(`<@${c.userId}>`), container];
+}
+
+// DM sent to the member when they are infracted / promoted
+function buildCaseDm(c, guildName, url) {
+  const infraction = c.kind === 'infraction';
+  const intro = infraction
+    ? `You have received a staff infraction in **${guildName}**.`
+    : `Congratulations! You have been promoted in **${guildName}**.`;
+
+  const fields = [];
+  if (infraction) {
+    fields.push(['Type', c.type]);
+  } else {
+    if (c.oldRank) fields.push(['Previous Rank', `**${c.oldRank}**`]);
+    fields.push(['New Rank', `**${c.newRank}**`]);
+  }
+  fields.push(['Reason', c.reason]);
+  if (infraction) fields.push(['Appealable', c.appealable ? 'Yes' : 'No']);
+  fields.push(['Notes', c.notes || 'N/A'], ['Issued By', c.issuerName || 'High-Ranking Staff Team']);
+
+  const container = shell(infraction ? 0xc0392b : cfg.color, infraction ? cfg.infractionBannerUrl : cfg.promotionBannerUrl)
+    .addTextDisplayComponents(text(`## ${infraction ? 'Staff Infraction' : 'You have been promoted'}\n${intro}`))
+    .addSeparatorComponents(divider(true))
+    .addTextDisplayComponents(text(fieldBlock(fields)))
+    .addSeparatorComponents(divider())
+    .addTextDisplayComponents(text(`-# Case ID: ${c.id}`));
+
+  if (url) {
+    container.addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setLabel('View Case').setStyle(ButtonStyle.Link).setURL(url),
+      ),
+    );
+  }
+  caseFooter(container, c.kind, c.createdAt);
+  return [container];
+}
+
+// history card for /infraction history and /promotion history
+function buildHistory(kind, target, list, guildId) {
+  const label = kind === 'infraction' ? 'Infraction' : 'Promotion';
+  const active = list.filter((x) => x.status === 'active').length;
+
+  const container = shell(cfg.color, '');
+  avatarSection(
+    container,
+    target.displayAvatarURL({ extension: 'png', size: 256 }),
+    text(`## ${label} History`),
+    text(
+      `> **Member:** <@${target.id}>\n` +
+        `> **Total:** \`${list.length}\` · **Active:** \`${active}\` · **Revoked:** \`${list.length - active}\``,
+    ),
+  );
+  container.addSeparatorComponents(divider());
+
+  if (!list.length) {
+    container.addTextDisplayComponents(text(`> No ${label.toLowerCase()} records found for this member.`));
+    return container;
+  }
+
+  const shown = list.slice(0, 10);
+  const entries = shown.map((c) => {
+    const what = kind === 'infraction' ? c.type : rankMention(c.newRankId, c.newRank);
+    const reason = c.reason.length > 90 ? `${c.reason.slice(0, 87)}...` : c.reason;
+    return `**[${c.id}](${caseUrl(c, guildId)})** · ${what} · ${c.status === 'active' ? 'Active' : 'Revoked'} · <t:${unix(c.createdAt)}:d>\n> ${reason}`;
+  });
+  container.addTextDisplayComponents(text(entries.join('\n')));
+  if (list.length > shown.length) {
+    container.addTextDisplayComponents(text(`-# Showing the latest ${shown.length} of ${list.length} records`));
+  }
+  return container;
+}
+
+/* ================================================================== */
+/* BOT                                                                 */
+/* ================================================================== */
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent, // needed to detect proof (links/attachments) in case threads
+    GatewayIntentBits.GuildVoiceStates, // voice join/leave logs
+    GatewayIntentBits.GuildModeration, // ban / unban logs
+  ],
+  partials: [Partials.Message], // lets the event log see deleted / edited messages that were sent before the bot started
+});
+
+let lastData = null;
+let lastOkAt = Math.floor(Date.now() / 1000);
+let apiOk = true;
+let refreshing = false;
+
+const EPHEMERAL = MessageFlags.Ephemeral;
+const V2 = MessageFlags.IsComponentsV2;
+const pingOpts = { roles: [cfg.pingRoleId] };
+
+const commands = [
+  new SlashCommandBuilder()
+    .setName('session')
+    .setDescription('Manage roleplay sessions')
+    .addSubcommand((s) =>
+      s
+        .setName('vote')
+        .setDescription('Open a session vote')
+        .addIntegerOption((o) =>
+          o.setName('votes').setDescription('Votes needed (default from .env)').setMinValue(1).setMaxValue(200),
+        ),
+    )
+    .addSubcommand((s) => s.setName('start').setDescription('Start a session and post the live panel'))
+    .addSubcommand((s) => s.setName('low').setDescription('Announce that the session is low on players'))
+    .addSubcommand((s) => s.setName('full').setDescription('Announce that the session is full'))
+    .addSubcommand((s) => s.setName('shutdown').setDescription('Shut the session down'))
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('ingame-players')
+    .setDescription('Show everyone currently in the server and their team')
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('player-view')
+    .setDescription('Look up a player by Roblox username')
+    .addStringOption((o) =>
+      o.setName('username').setDescription('Roblox username').setRequired(true).setMaxLength(40),
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('say')
+    .setDescription('Make the bot send a message')
+    .addStringOption((o) =>
+      o
+        .setName('message')
+        .setDescription('What to say (use \\n for a new line)')
+        .setRequired(true)
+        .setMaxLength(2000),
+    )
+    .addChannelOption((o) =>
+      o
+        .setName('channel')
+        .setDescription('Where to send it (default: this channel)')
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('erlc-command')
+    .setDescription('Run a command in the ER:LC server')
+    .addStringOption((o) =>
+      o
+        .setName('command')
+        .setDescription('The command to run, e.g. :h Hello everyone')
+        .setRequired(true)
+        .setMaxLength(300),
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('infraction')
+    .setDescription('Staff infractions')
+    .addSubcommand((s) =>
+      s
+        .setName('issue')
+        .setDescription('Issue a staff infraction (creates a proof thread)')
+        .addUserOption((o) => o.setName('member').setDescription('Staff member').setRequired(true))
+        .addStringOption((o) =>
+          o
+            .setName('type')
+            .setDescription('Infraction type')
+            .setRequired(true)
+            .addChoices(...INFRACTION_TYPES.map((t) => ({ name: t, value: t }))),
+        )
+        .addStringOption((o) => o.setName('reason').setDescription('Reason').setRequired(true).setMaxLength(500))
+        .addBooleanOption((o) => o.setName('appealable').setDescription('Can this be appealed? (default: yes)'))
+        .addStringOption((o) => o.setName('notes').setDescription('Extra notes').setMaxLength(500)),
+    )
+    .addSubcommand((s) =>
+      s
+        .setName('revoke')
+        .setDescription('Revoke an infraction')
+        .addStringOption((o) => o.setName('case').setDescription('Case ID').setRequired(true).setMaxLength(12))
+        .addStringOption((o) => o.setName('reason').setDescription('Why it is being revoked').setRequired(true).setMaxLength(300)),
+    )
+    .addSubcommand((s) =>
+      s
+        .setName('history')
+        .setDescription('View a staff member\'s infraction history')
+        .addUserOption((o) => o.setName('member').setDescription('Staff member').setRequired(true)),
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('promotion')
+    .setDescription('Staff promotions')
+    .addSubcommand((s) =>
+      s
+        .setName('issue')
+        .setDescription('Issue a staff promotion')
+        .addUserOption((o) => o.setName('member').setDescription('Staff member').setRequired(true))
+        .addRoleOption((o) => o.setName('new_rank').setDescription('New rank (role)').setRequired(true))
+        .addStringOption((o) => o.setName('reason').setDescription('Reason').setRequired(true).setMaxLength(500))
+        .addRoleOption((o) => o.setName('old_rank').setDescription('Previous rank (role)'))
+        .addStringOption((o) => o.setName('notes').setDescription('Extra notes').setMaxLength(500)),
+    )
+    .addSubcommand((s) =>
+      s
+        .setName('revoke')
+        .setDescription('Revoke a promotion')
+        .addStringOption((o) => o.setName('case').setDescription('Case ID').setRequired(true).setMaxLength(12))
+        .addStringOption((o) => o.setName('reason').setDescription('Why it is being revoked').setRequired(true).setMaxLength(300)),
+    )
+    .addSubcommand((s) =>
+      s
+        .setName('history')
+        .setDescription('View a staff member\'s promotion history')
+        .addUserOption((o) => o.setName('member').setDescription('Staff member').setRequired(true)),
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('verify')
+    .setDescription('Link your Roblox account to your Discord account')
+    .addStringOption((o) =>
+      o.setName('username').setDescription('Your Roblox username').setRequired(true).setMaxLength(40),
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('unlink')
+    .setDescription('Unlink your Roblox account (management can unlink others)')
+    .addUserOption((o) => o.setName('member').setDescription('Member to unlink (management only)'))
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName('background-check')
+    .setDescription("Show a member's Roblox details and the servers they are in")
+    .addUserOption((o) => o.setName('member').setDescription('Discord member'))
+    .addStringOption((o) => o.setName('username').setDescription('Roblox username').setMaxLength(40))
+    .toJSON(),
+];
+
+/* ================================================================== */
+/* IN-GAME LOGS (command / kick+ban / kill / join+leave)               */
+/* ================================================================== */
+
+const clean = (s, max = 200) => String(s ?? '').replace(/`/g, "'").replace(/\s+/g, ' ').trim().slice(0, max);
+const pl = (p) => `\`${clean(p.name, 40)}\``;
+
+// one card with many lines (chunked so we never hit Discord's size limits)
+async function sendLines(channelId, color, title, lines) {
+  if (!channelId || !lines.length) return;
+  try {
+    const ch = await client.channels.fetch(channelId);
+    const chunks = [];
+    let cur = '';
+    for (const l of lines) {
+      if ((cur + l).length > 3200) {
+        chunks.push(cur);
+        cur = '';
+      }
+      cur += `${l}\n`;
+    }
+    if (cur) chunks.push(cur);
+    for (const body of chunks.slice(0, 5)) {
+      const c = new ContainerBuilder().setAccentColor(color).addTextDisplayComponents(text(`### ${title}\n${body}`));
+      await ch.send({ components: [c], flags: V2, allowedMentions: { parse: [] } });
+    }
+  } catch (err) {
+    console.error(`[log:${title}]`, err.message);
+  }
+}
+
+const KICKBAN = /^:(kick|ban|unban|tempban)\b\s*(.*)$/i;
+const KICKBAN_STYLE = {
+  kick: { label: 'Kick', color: 0xf39c12 },
+  ban: { label: 'Ban', color: 0xc0392b },
+  tempban: { label: 'Temporary Ban', color: 0xc0392b },
+  unban: { label: 'Unban', color: 0x2ecc71 },
+};
+
+async function sendKickBan(entries) {
+  if (!cfg.kickBanLogChannelId || !entries.length) return;
+  try {
+    const ch = await client.channels.fetch(cfg.kickBanLogChannelId);
+    for (const e of entries.slice(0, 10)) {
+      const m = KICKBAN.exec(e.command.trim());
+      const style = KICKBAN_STYLE[m[1].toLowerCase()];
+      const [target, ...rest] = m[2].trim().split(/\s+/);
+      const reason = rest.join(' ');
+      const c = new ContainerBuilder()
+        .setAccentColor(style.color)
+        .addTextDisplayComponents(
+          text(
+            `## ${style.label} Log\n` +
+              `**Moderator:**\n${pl(e.player)}\n\n` +
+              `**Target:**\n\`${clean(target || 'Unknown', 60)}\`\n\n` +
+              `**Reason:**\n${reason ? clean(reason, 300) : 'N/A'}\n\n` +
+              `**Command:**\n\`${clean(e.command)}\``,
+          ),
+        )
+        .addSeparatorComponents(divider())
+        .addTextDisplayComponents(text(`-# ${cfg.footerText ? `${cfg.footerText} • ` : ''}<t:${e.ts}:f>`));
+      await ch.send({ components: [c], flags: V2, allowedMentions: { parse: [] } });
+    }
+  } catch (err) {
+    console.error('[log:kickban]', err.message);
+  }
+}
+
+async function pollLogs(full) {
+  const L = state.logs;
+  const seen = new Set(L.seen);
+  const fresh = { join: [], kill: [], command: [] };
+  const add = (type, key, entry) => {
+    if (seen.has(key)) return;
+    seen.add(key);
+    L.seen.push(key);
+    fresh[type].push(entry);
+  };
+
+  for (const e of full.logs.join) add('join', `j|${e.ts}|${e.player.name}|${e.join}`, e);
+  for (const e of full.logs.kill) add('kill', `k|${e.ts}|${e.killer.name}|${e.killed.name}`, e);
+  for (const e of full.logs.command) add('command', `c|${e.ts}|${e.player.name}|${e.command}`, e);
+  if (L.seen.length > 2000) L.seen = L.seen.slice(-1500);
+
+  const first = !L.seeded; // very first poll only records what already exists, so old logs are not dumped
+  L.seeded = true;
+  save();
+  if (first) return;
+
+  const byTs = (a, b) => a.ts - b.ts;
+  fresh.join.sort(byTs);
+  fresh.kill.sort(byTs);
+  fresh.command.sort(byTs);
+
+  await sendLines(
+    cfg.commandLogChannelId,
+    cfg.color,
+    'Command Logs',
+    fresh.command.map((e) => `> ${pl(e.player)} ran \`${clean(e.command)}\` · <t:${e.ts}:T>`),
+  );
+  await sendKickBan(fresh.command.filter((e) => KICKBAN.test(e.command.trim())));
+  await sendLines(
+    cfg.killLogChannelId,
+    0xc0392b,
+    'Kill Logs',
+    fresh.kill.map((e) => `> ${pl(e.killer)} killed ${pl(e.killed)} · <t:${e.ts}:T>`),
+  );
+  await sendLines(
+    cfg.joinLeaveLogChannelId,
+    cfg.color,
+    'Join / Leave Logs',
+    fresh.join.map((e) => `> ${pl(e.player)} **${e.join ? 'joined' : 'left'}** the server · <t:${e.ts}:T>`),
+  );
+}
+
+/* ---------------- helpers: durations ---------------- */
+
+function fmtDur(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  if (s < 60) return plural(s, 'second');
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const parts = [];
+  if (h) parts.push(plural(h, 'hour'));
+  if (m) parts.push(plural(m, 'minute'));
+  return parts.join(' ');
+}
+
+/* ---------------- watcher (in-game logs, one API request per tick) ---------------- */
+
+function startLogWatcher() {
+  let running = false;
+  let lastErr = '';
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      let full;
+      try {
+        full = await getFull(Math.max(1_000, cfg.logPollMs - 1_000));
+        lastErr = '';
+      } catch (err) {
+        if (err.status === 422 || err.code === 3002) {
+          full = { players: [], staff: null, logs: { join: [], kill: [], command: [] } }; // server empty
+        } else {
+          if (err.message !== lastErr) console.error(`[watcher] ${err.message}`);
+          lastErr = err.message;
+          return;
+        }
+      }
+      await pollLogs(full);
+    } catch (err) {
+      console.error('[watcher]', err.message);
+    } finally {
+      running = false;
+    }
+  };
+  tick();
+  setInterval(tick, cfg.logPollMs);
+}
+
+/* ---------------- helpers ---------------- */
+
+function isManager(member) {
+  if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
+  return cfg.managerRoleIds.some((id) => member.roles.cache.has(id));
+}
+
+// /ingame-players, /player-view, /say, infractions, promotions:
+// MGMT_ROLE_IDS (falls back to SESSION_MANAGER_ROLE_IDS if blank)
+function isMgmt(member) {
+  if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
+  const ids = cfg.mgmtRoleIds.length ? cfg.mgmtRoleIds : cfg.managerRoleIds;
+  return ids.some((id) => member.roles.cache.has(id));
+}
+
+// /erlc-command: ONLY the roles listed in ERLC_COMMAND_ROLE_IDS (no admin bypass, no fallback)
+function canRunErlcCommand(member) {
+  return cfg.erlcCommandRoleIds.some((id) => member.roles.cache.has(id));
+}
+
+function roleCount(guild, roleId) {
+  return guild.roles.cache.get(roleId)?.members.size ?? 0;
+}
+
+const sessionChannel = () => client.channels.fetch(cfg.channelId);
+
+async function closeVote() {
+  const v = state.vote;
+  if (!v || !v.open) return;
+  v.open = false;
+  save();
+  try {
+    const ch = await client.channels.fetch(v.channelId);
+    const msg = await ch.messages.fetch(v.messageId);
+    await msg.edit({ components: buildVote(v, true), flags: V2 });
+  } catch {
+    /* message already deleted */
+  }
+}
+
+async function fetchData() {
+  try {
+    lastData = await getServerStatus();
+    lastOkAt = Math.floor(Date.now() / 1000);
+    apiOk = true;
+  } catch (err) {
+    apiOk = false;
+    console.error(`[ER:LC] ${err.message}`);
+  }
+}
+
+/* ---------------- live panel refresh ---------------- */
+
+async function refreshPanel({ skipFetch = false } = {}) {
+  const s = state.session;
+  if (!s?.messageId || refreshing) return;
+  refreshing = true;
+
+  try {
+    if (s.status !== 'offline' && !skipFetch) await fetchData();
+
+    const guild = await client.guilds.fetch(cfg.guildId);
+    const channel = await client.channels.fetch(s.channelId);
+    const message = await channel.messages.fetch(s.messageId);
+
+    const panel = buildPanel({
+      status: s.status,
+      data: lastData,
+      moderating: roleCount(guild, cfg.moderatingRoleId),
+      onBreak: roleCount(guild, cfg.onBreakRoleId),
+      updatedAt: Math.floor(Date.now() / 1000),
+      apiOk,
+    });
+
+    await message.edit({ components: [panel], flags: V2 });
+  } catch (err) {
+    if (err.code === 10008 || err.code === 10003) {
+      state.session = null; // panel message or channel deleted
+      save();
+    } else {
+      console.error('[panel]', err.message);
+    }
+  } finally {
+    refreshing = false;
+  }
+}
+
+/* ---------------- /session ---------------- */
+
+async function handleSession(i) {
+  if (!isManager(i.member)) {
+    return i.reply({ content: 'You do not have permission to manage sessions.', flags: EPHEMERAL });
+  }
+
+  const sub = i.options.getSubcommand();
+  await i.deferReply({ flags: EPHEMERAL });
+  const channel = await sessionChannel();
+  const active = state.session && state.session.status !== 'offline';
+
+  if (sub === 'vote') {
+    await closeVote();
+    const vote = {
+      channelId: channel.id,
+      messageId: null,
+      needed: i.options.getInteger('votes') ?? cfg.voteThreshold,
+      voters: [],
+      open: true,
+    };
+    const pingFail = await sendPing(channel);
+    const msg = await channel.send({ components: buildVote(vote), flags: V2 });
+    vote.messageId = msg.id;
+    state.vote = vote;
+    save();
+    return i.editReply(`Session vote posted in ${channel}.${pingFail}`);
+  }
+
+  if (sub === 'start') {
+    if (active) return i.editReply('A session is already live. Use `/session shutdown` first.');
+    await closeVote();
+    await fetchData();
+
+    const pingFail = await sendPing(channel);
+    const panelMsg = await channel.send({
+      components: [
+        buildPanel({
+          status: 'online',
+          data: lastData,
+          moderating: roleCount(i.guild, cfg.moderatingRoleId),
+          onBreak: roleCount(i.guild, cfg.onBreakRoleId),
+          updatedAt: Math.floor(Date.now() / 1000),
+          apiOk,
+        }),
+      ],
+      flags: V2,
+    });
+
+    state.session = {
+      channelId: channel.id,
+      messageId: panelMsg.id,
+      status: 'online',
+      startedAt: Date.now(),
+    };
+    save();
+    return i.editReply(`Session started. Live panel posted in ${channel}.${pingFail}`);
+  }
+
+  if (!active) return i.editReply('There is no live session. Use `/session start` first.');
+
+  if (sub === 'low' || sub === 'full') {
+    state.session.status = sub;
+    save();
+    const pingFail = await sendPing(channel);
+    await channel.send({ components: buildAnnounce(sub, lastData, true), flags: V2 });
+    await refreshPanel({ skipFetch: true });
+    return i.editReply(`Session marked as **${sub}**.${pingFail}`);
+  }
+
+  if (sub === 'shutdown') {
+    state.session.status = 'offline';
+    save();
+    await channel.send({ components: buildAnnounce('shutdown'), flags: V2 });
+    await refreshPanel({ skipFetch: true });
+    return i.editReply('Session shut down.');
+  }
+}
+
+/* ---------------- /say ---------------- */
+
+async function handleSay(i) {
+  if (!isMgmt(i.member)) {
+    return i.reply({ content: 'This command is restricted to management.', flags: EPHEMERAL });
+  }
+  const content = i.options.getString('message', true).replace(/\\n/g, '\n');
+  const target = i.options.getChannel('channel') ?? i.channel;
+
+  await i.deferReply({ flags: EPHEMERAL });
+  if (!target?.isTextBased()) return i.editReply('I cannot send messages in that channel.');
+
+  const parse = ['users', 'roles'];
+  if (i.member.permissions.has(PermissionFlagsBits.MentionEveryone)) parse.push('everyone');
+
+  try {
+    await target.send({ content, allowedMentions: { parse } });
+  } catch (err) {
+    console.error('[say]', err.message);
+    return i.editReply('I could not send that. Check my permissions in the channel.');
+  }
+  return i.editReply(`Message sent in ${target}.`);
+}
+
+/* ---------------- /erlc-command ---------------- */
+
+async function handleErlcCommand(i) {
+  if (!cfg.erlcCommandRoleIds.length) {
+    return i.reply({
+      content: 'No roles are set up for this command yet. Add ERLC_COMMAND_ROLE_IDS to the .env.',
+      flags: EPHEMERAL,
+    });
+  }
+  if (!canRunErlcCommand(i.member)) {
+    return i.reply({ content: 'You do not have permission to run server commands.', flags: EPHEMERAL });
+  }
+
+  let command = i.options.getString('command', true).replace(/\s*\n\s*/g, ' ').trim();
+  if (!command.startsWith(':')) command = `:${command}`;
+
+  await i.deferReply({ flags: EPHEMERAL });
+
+  try {
+    await erlcCommand(command);
+  } catch (err) {
+    console.error('[erlc-command]', err.message);
+    return i.editReply(erlcHint(err));
+  }
+
+  console.log(`[erlc-command] ${i.user.tag} (${i.user.id}) ran: ${command}`);
+  return i.editReply(`Command sent to the server: \`${clean(command, 300)}\``);
+}
+
+/* ---------------- /ingame-players ---------------- */
+
+async function handleIngamePlayers(i) {
+  if (!isMgmt(i.member)) {
+    return i.reply({ content: 'This command is restricted to management.', flags: EPHEMERAL });
+  }
+  await i.deferReply();
+
+  let players;
+  try {
+    players = await getPlayers();
+  } catch (err) {
+    console.error('[players]', err.message);
+    return i.editReply(erlcHint(err));
+  }
+
+  return i.editReply({ components: [buildPlayersView(players)], flags: V2 });
+}
+
+/* ---------------- /player-view ---------------- */
+
+async function handlePlayerView(i) {
+  if (!isMgmt(i.member)) {
+    return i.reply({ content: 'This command is restricted to management.', flags: EPHEMERAL });
+  }
+  const input = i.options.getString('username').trim();
+  await i.deferReply();
+
+  let user;
+  try {
+    user = await robloxLookup(input);
+  } catch (err) {
+    console.error('[roblox]', err.message);
+    return i.editReply('I could not reach Roblox right now. Try again in a moment.');
+  }
+  if (!user) return i.editReply(`I couldn't find a Roblox user named \`${input}\`.`);
+
+  const [full, avatar] = await Promise.all([
+    getFull().catch((err) => {
+      console.error('[player-view]', err.message);
+      return null;
+    }),
+    robloxAvatar(user.id),
+  ]);
+  const players = full ? full.players : null;
+  const staff = full ? full.staff : null;
+
+  const inGame = players ? players.find((p) => p.id === user.id) : undefined;
+  const rank = rankFor(user.id, inGame, staff);
+  const noteText = !inGame && !staff ? 'Staff rank could not be checked while the player is offline.' : null;
+
+  return i.editReply({
+    components: [buildPlayerView({ user, avatar, players, inGame, rank, note: noteText })],
+    flags: V2,
+  });
+}
+
+/* ---------------- /infraction & /promotion ---------------- */
+
+function newCaseId() {
+  let id;
+  do {
+    id = randomBytes(3).toString('hex').toUpperCase();
+  } while (state.cases.some((c) => c.id === id));
+  return id;
+}
+
+async function refreshCaseMessage(c) {
+  try {
+    const ch = await client.channels.fetch(c.channelId);
+    const msg = await ch.messages.fetch(c.messageId);
+    await msg.edit({ components: buildCaseMessage(c), flags: V2, allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.error('[case]', err.message);
+  }
+}
+
+// Best-effort DM. Returns true if delivered, false if the member has DMs closed.
+async function dmUser(userId, components) {
+  if (!cfg.dmEnabled) return null;
+  try {
+    const user = await client.users.fetch(userId);
+    await user.send({ components, flags: V2, allowedMentions: { parse: [] } });
+    return true;
+  } catch (err) {
+    console.error(`[dm] ${userId}: ${err.message}`);
+    return false;
+  }
+}
+
+async function revokeCase(c, byId, reason, { auto = false } = {}) {
+  if (c.status === 'revoked') return false;
+  c.status = 'revoked';
+  c.revokedBy = byId;
+  c.revokedAt = Date.now();
+  c.revokeReason = reason;
+  if (c.kind === 'infraction' && c.proof === 'pending') c.proof = auto ? 'missing' : null;
+  save();
+
+  await refreshCaseMessage(c);
+
+  if (c.threadId) {
+    try {
+      const thread = await client.channels.fetch(c.threadId);
+      await thread.send({
+        components: [
+          note(
+            auto ? 'Case revoked automatically' : 'Case revoked',
+            auto ? 'No proof was provided before the deadline.' : `Revoked by <@${byId}>. ${reason}`,
+            0x2b2d31,
+          ),
+        ],
+        flags: V2,
+        allowedMentions: { parse: [] },
+      });
+    } catch {
+      /* thread deleted */
+    }
+  }
+
+  // let the member know it was revoked
+  await dmUser(c.userId, [
+    note(
+      `Your ${c.kind} has been revoked`,
+      `Case \`${c.id}\` was revoked${auto ? ' automatically' : ''}. ${reason}`,
+      0x2b2d31,
+    ),
+  ]);
+  return true;
+}
+
+async function issueCase(i, kind) {
+  const channelId = kind === 'infraction' ? cfg.infractionChannelId : cfg.promotionChannelId;
+  if (!channelId) {
+    return i.reply({
+      content: `Set ${kind === 'infraction' ? 'INFRACTION_CHANNEL_ID' : 'PROMOTION_CHANNEL_ID'} in the .env first.`,
+      flags: EPHEMERAL,
+    });
+  }
+  const target = i.options.getUser('member', true);
+  if (target.bot) return i.reply({ content: 'You cannot issue this to a bot.', flags: EPHEMERAL });
+
+  await i.deferReply({ flags: EPHEMERAL });
+  const channel = await client.channels.fetch(channelId).catch(() => null);
+  if (!channel?.isTextBased()) {
+    return i.editReply('I cannot access the configured channel. Check the channel ID and my permissions.');
+  }
+
+  const notes = i.options.getString('notes');
+  const c = {
+    id: newCaseId(),
+    kind,
+    userId: target.id,
+    issuerId: i.user.id,
+    issuerName: i.member?.displayName || i.user.username,
+    avatar: target.displayAvatarURL({ extension: 'png', size: 256 }),
+    reason: oneLine(i.options.getString('reason', true)),
+    notes: notes ? oneLine(notes) : null,
+    createdAt: Date.now(),
+    status: 'active',
+    channelId: channel.id,
+    messageId: null,
+    threadId: null,
+  };
+
+  if (kind === 'infraction') {
+    c.type = i.options.getString('type', true);
+    c.appealable = i.options.getBoolean('appealable') ?? true;
+    c.proof = 'pending';
+    c.proofDue = Date.now() + cfg.proofMinutes * 60_000;
+  } else {
+    const newRole = i.options.getRole('new_rank', true);
+    const oldRole = i.options.getRole('old_rank');
+    c.newRankId = newRole.id;
+    c.newRank = oneLine(newRole.name, 60);
+    c.oldRankId = oldRole ? oldRole.id : null;
+    c.oldRank = oldRole ? oneLine(oldRole.name, 60) : null;
+  }
+
+  const msg = await channel.send({
+    components: buildCaseMessage(c),
+    flags: V2,
+    allowedMentions: { parse: [], users: [target.id] },
+  });
+  c.messageId = msg.id;
+  state.cases.push(c);
+  save();
+
+  let extra = '';
+  if (kind === 'infraction') {
+    try {
+      const thread = await msg.startThread({ name: `Proof | ${c.id}`, autoArchiveDuration: 1440 });
+      c.threadId = thread.id;
+      await thread.send({
+        components: [
+          text(`<@${i.user.id}>`),
+          note(
+            `Proof required | Case ${c.id}`,
+            `Upload screenshots, a video or a link in this thread as evidence. If no proof is provided <t:${unix(c.proofDue)}:R>, this infraction will be revoked automatically.`,
+          ),
+        ],
+        flags: V2,
+        allowedMentions: { parse: [], users: [i.user.id] },
+      });
+    } catch (err) {
+      console.error('[thread]', err.message);
+      c.proof = null; // cannot enforce proof without a thread
+      extra = ' I could not create the proof thread, so automatic revocation is off for this case. Check my thread permissions.';
+      await refreshCaseMessage(c);
+    }
+    save();
+  }
+
+  // DM the member
+  const dmResult = await dmUser(target.id, buildCaseDm(c, i.guild.name, caseUrl(c, i.guildId)));
+  if (dmResult === true) extra += ' The member was sent a DM.';
+  else if (dmResult === false) extra += ' I could not DM the member (their DMs are closed).';
+
+  return i.editReply(`Case \`${c.id}\` issued in ${channel}.${extra}`);
+}
+
+async function revokeCommand(i, kind) {
+  const id = i.options.getString('case', true).trim().replace('#', '').toUpperCase();
+  const c = state.cases.find((x) => x.id === id && x.kind === kind);
+  if (!c) return i.reply({ content: `No ${kind} found with case ID \`${id}\`.`, flags: EPHEMERAL });
+  if (c.status === 'revoked') return i.reply({ content: `Case \`${id}\` is already revoked.`, flags: EPHEMERAL });
+
+  await i.deferReply({ flags: EPHEMERAL });
+  await revokeCase(c, i.user.id, oneLine(i.options.getString('reason', true), 300));
+  return i.editReply(`Case \`${id}\` revoked.`);
+}
+
+async function historyCommand(i, kind) {
+  const target = i.options.getUser('member', true);
+  await i.deferReply();
+  const list = state.cases
+    .filter((c) => c.kind === kind && c.userId === target.id)
+    .sort((a, b) => b.createdAt - a.createdAt);
+  return i.editReply({ components: [buildHistory(kind, target, list, i.guildId)], flags: V2 });
+}
+
+async function handleCase(i, kind) {
+  if (!isMgmt(i.member)) {
+    return i.reply({ content: 'This command is restricted to management.', flags: EPHEMERAL });
+  }
+  const sub = i.options.getSubcommand();
+  if (sub === 'issue') return issueCase(i, kind);
+  if (sub === 'revoke') return revokeCommand(i, kind);
+  if (sub === 'history') return historyCommand(i, kind);
+}
+
+// Revoke button -> reason popup -> revoke
+async function handleCaseRevokeButton(i) {
+  if (!isMgmt(i.member)) {
+    return i.reply({ content: 'Only management can revoke cases.', flags: EPHEMERAL });
+  }
+  const id = i.customId.split(':')[1];
+  const c = state.cases.find((x) => x.id === id);
+  if (!c || c.status === 'revoked') {
+    return i.reply({ content: 'This case is already revoked or no longer exists.', flags: EPHEMERAL });
+  }
+  const modal = new ModalBuilder()
+    .setCustomId(`case_revoke_modal:${id}`)
+    .setTitle(`Revoke case ${id}`)
+    .addComponents(
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder()
+          .setCustomId('reason')
+          .setLabel('Reason for revoking')
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(true)
+          .setMinLength(3)
+          .setMaxLength(300),
+      ),
+    );
+  return i.showModal(modal);
+}
+
+async function handleCaseRevokeModal(i) {
+  const id = i.customId.split(':')[1];
+  const c = state.cases.find((x) => x.id === id);
+  await i.deferReply({ flags: EPHEMERAL });
+  if (!c) return i.editReply('That case no longer exists.');
+  const ok = await revokeCase(c, i.user.id, oneLine(i.fields.getTextInputValue('reason'), 300));
+  return i.editReply(ok ? `Case \`${id}\` revoked.` : 'That case was already revoked.');
+}
+
+/* ---------------- proof tracking ---------------- */
+
+// Proof = an attachment or link posted in the case thread by the issuer or management
+client.on('messageCreate', async (m) => {
+  try {
+    if (m.author.bot || !m.guild || !m.channel.isThread()) return;
+    const c = state.cases.find(
+      (x) => x.threadId === m.channelId && x.kind === 'infraction' && x.status === 'active' && x.proof === 'pending',
+    );
+    if (!c) return;
+    const allowed = m.author.id === c.issuerId || (m.member && isMgmt(m.member));
+    if (!allowed) return;
+    const hasProof = m.attachments.size > 0 || /https?:\/\/\S+/i.test(m.content || '');
+    if (!hasProof) return;
+
+    c.proof = 'provided';
+    c.proofBy = m.author.id;
+    save();
+    await refreshCaseMessage(c);
+    await m.channel.send({
+      components: [note('Proof received', 'Evidence has been logged. This case will not be revoked automatically.')],
+      flags: V2,
+    });
+  } catch (err) {
+    console.error('[proof]', err.message);
+  }
+});
+
+// Auto-revoke infractions whose proof deadline has passed (checked every 30s, survives restarts)
+async function checkProofDeadlines() {
+  const now = Date.now();
+  for (const c of state.cases) {
+    if (c.kind === 'infraction' && c.status === 'active' && c.proof === 'pending' && c.proofDue <= now) {
+      await revokeCase(c, 'system', 'No proof was provided before the deadline.', { auto: true }).catch((err) =>
+        console.error('[auto-revoke]', err.message),
+      );
+    }
+  }
+}
+
+function startProofWatcher() {
+  let running = false;
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await checkProofDeadlines();
+    } finally {
+      running = false;
+    }
+  };
+  tick();
+  setInterval(tick, 30_000);
+}
+
+/* ================================================================== */
+/* VERIFICATION (/verify, /unlink, /background-check)                  */
+/* ================================================================== */
+
+const VERIFY_MINUTES = 10;
+const links = () => state.verify.links; // discordId -> { robloxId, robloxName, displayName, linkedAt }
+const pendingVerify = () => state.verify.pending; // discordId -> { robloxId, robloxName, displayName, code, expires }
+const linkByRoblox = (robloxId) => Object.entries(links()).find(([, l]) => l.robloxId === robloxId);
+
+async function rbxJson(url) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+const robloxProfile = (id) => rbxJson(`https://users.roblox.com/v1/users/${id}`);
+
+const nickFor = (l) => l.robloxName.slice(0, 32);
+
+// Roles are created automatically (named "Verified" / "Unverified") and remembered, so no .env IDs are needed
+const vRoles = () => state.verify.roles;
+
+async function ensureVerifyRoles(guild) {
+  const r = vRoles();
+  try {
+    await guild.roles.fetch();
+    for (const [key, name] of [
+      ['verified', 'Verified'],
+      ['unverified', 'Unverified'],
+    ]) {
+      let role =
+        guild.roles.cache.get(r[key]) || guild.roles.cache.find((x) => x.name.toLowerCase() === name.toLowerCase());
+      if (!role) {
+        role = await guild.roles.create({ name, permissions: [], reason: 'Created by the verification system' });
+        console.log(`[verify] created the "${name}" role (${role.id})`);
+      }
+      r[key] = role.id;
+    }
+    save();
+  } catch (err) {
+    console.error('[verify roles setup]', err.message);
+  }
+}
+
+// Gives the verified role, removes the unverified role and sets the nickname. Returns a warning string ('' if all fine).
+async function applyVerified(userId, l) {
+  let member;
+  try {
+    const guild = await client.guilds.fetch(cfg.guildId);
+    member = await guild.members.fetch(userId);
+  } catch (err) {
+    console.error('[verify member]', err.message);
+    return 'I could not find you in the server to update your roles and nickname.';
+  }
+
+  const problems = [];
+  try {
+    if (vRoles().verified && !member.roles.cache.has(vRoles().verified)) await member.roles.add(vRoles().verified);
+    if (vRoles().unverified && member.roles.cache.has(vRoles().unverified)) await member.roles.remove(vRoles().unverified);
+  } catch (err) {
+    console.error('[verify roles]', err.message);
+    problems.push('I could not update your roles. Check that I have Manage Roles and my role is above the verified role.');
+  }
+  try {
+    const nick = nickFor(l);
+    if (member.nickname !== nick) await member.setNickname(nick, 'Roblox verification');
+  } catch (err) {
+    console.error('[verify nick]', err.message);
+    problems.push('I could not change your nickname (I cannot rename the server owner or anyone above my role).');
+  }
+  return problems.join(' ');
+}
+
+// Undo of the above (used by /unlink)
+async function removeVerified(userId) {
+  try {
+    const guild = await client.guilds.fetch(cfg.guildId);
+    const member = await guild.members.fetch(userId);
+    if (vRoles().verified && member.roles.cache.has(vRoles().verified)) await member.roles.remove(vRoles().verified);
+    if (vRoles().unverified && !member.roles.cache.has(vRoles().unverified)) await member.roles.add(vRoles().unverified);
+    if (member.nickname) await member.setNickname(null, 'Roblox account unlinked');
+  } catch (err) {
+    console.error('[unlink member]', err.message);
+  }
+}
+
+function buildVerifyCard(p) {
+  const container = shell(cfg.color, '')
+    .addTextDisplayComponents(
+      text(
+        `## Verify your Roblox account\n` +
+          `> Follow these steps to link **${clean(p.robloxName, 40)}** to your Discord account.`,
+      ),
+    )
+    .addSeparatorComponents(divider())
+    .addTextDisplayComponents(
+      text(
+        `**1.** Open your Roblox profile and edit your **About** section.\n` +
+          `**2.** Paste this code anywhere in it:\n` +
+          `\`\`\`\n${p.code}\n\`\`\`\n` +
+          `**3.** Save it, then press **I've added the code** below.\n\n` +
+          `-# This code expires <t:${unix(p.expires)}:R>. You can delete it from your profile once you are verified.`,
+      ),
+    )
+    .addSeparatorComponents(divider())
+    .addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('verify_check').setLabel("I've added the code").setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+          .setLabel('Open Roblox Profile')
+          .setStyle(ButtonStyle.Link)
+          .setURL(`https://www.roblox.com/users/${p.robloxId}/profile`),
+        new ButtonBuilder().setCustomId('verify_cancel').setLabel('Cancel').setStyle(ButtonStyle.Secondary),
+      ),
+    );
+  return container;
+}
+
+async function handleVerify(i) {
+  const existing = links()[i.user.id];
+  if (existing) {
+    return i.reply({
+      content: `You are already verified as \`${existing.robloxName}\`. Use \`/unlink\` first if you want to link a different account.`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  const input = i.options.getString('username', true).trim();
+  await i.deferReply({ flags: EPHEMERAL });
+
+  let user;
+  try {
+    user = await robloxLookup(input);
+  } catch (err) {
+    console.error('[verify roblox]', err.message);
+    return i.editReply('I could not reach Roblox right now. Try again in a moment.');
+  }
+  if (!user) return i.editReply(`I couldn't find a Roblox user named \`${clean(input, 40)}\`.`);
+
+  const taken = linkByRoblox(user.id);
+  if (taken && taken[0] !== i.user.id) {
+    return i.editReply('That Roblox account is already linked to another Discord account. If it is yours, ask management to unlink it.');
+  }
+
+  const pending = {
+    robloxId: user.id,
+    robloxName: user.name,
+    displayName: user.displayName,
+    code: `VERIFY-${randomBytes(4).toString('hex').toUpperCase()}`,
+    expires: Date.now() + VERIFY_MINUTES * 60_000,
+  };
+  pendingVerify()[i.user.id] = pending;
+  save();
+
+  return i.editReply({ components: [buildVerifyCard(pending)], flags: V2 });
+}
+
+async function handleVerifyButton(i) {
+  const p = pendingVerify()[i.user.id];
+
+  if (i.customId === 'verify_cancel') {
+    delete pendingVerify()[i.user.id];
+    save();
+    return i.update({
+      components: [note('Verification cancelled', 'Run `/verify` again whenever you want to start over.', 0x2b2d31)],
+      flags: V2,
+    });
+  }
+
+  if (!p) {
+    return i.reply({ content: 'You have no verification in progress. Run `/verify` to start.', flags: EPHEMERAL });
+  }
+  if (p.expires < Date.now()) {
+    delete pendingVerify()[i.user.id];
+    save();
+    return i.update({
+      components: [note('Code expired', 'Run `/verify` again to get a new code.', 0xed4245)],
+      flags: V2,
+    });
+  }
+
+  await i.deferUpdate();
+  const prof = await robloxProfile(p.robloxId);
+  if (!prof) {
+    return i.followUp({ content: 'I could not reach Roblox right now. Try again in a moment.', flags: EPHEMERAL });
+  }
+  if (!String(prof.description || '').includes(p.code)) {
+    return i.followUp({
+      content:
+        "I couldn't find the code in that profile's About section. Make sure you saved it, wait a few seconds, then press the button again.",
+      flags: EPHEMERAL,
+    });
+  }
+
+  const taken = linkByRoblox(p.robloxId);
+  if (taken && taken[0] !== i.user.id) {
+    delete pendingVerify()[i.user.id];
+    save();
+    return i.editReply({
+      components: [note('Already linked', 'That Roblox account was linked to another Discord account in the meantime.', 0xed4245)],
+      flags: V2,
+    });
+  }
+
+  const l = {
+    robloxId: p.robloxId,
+    robloxName: prof.name,
+    displayName: prof.displayName,
+    linkedAt: Date.now(),
+  };
+  links()[i.user.id] = l;
+  delete pendingVerify()[i.user.id];
+  save();
+
+  const warn = await applyVerified(i.user.id, l);
+  console.log(`[verify] ${i.user.tag} (${i.user.id}) linked to Roblox ${l.robloxName} (${l.robloxId})`);
+  return i.editReply({
+    components: [
+      note(
+        'You are verified',
+        `You are now linked to **${clean(l.robloxName, 40)}**. You can remove the code from your Roblox profile.${warn ? `\n> ${warn}` : ''}`,
+        0x2ecc71,
+      ),
+    ],
+    flags: V2,
+  });
+}
+
+async function handleUnlink(i) {
+  const target = i.options.getUser('member');
+  let userId = i.user.id;
+  if (target && target.id !== i.user.id) {
+    if (!isMgmt(i.member)) {
+      return i.reply({ content: 'Only management can unlink other members.', flags: EPHEMERAL });
+    }
+    userId = target.id;
+  }
+  const self = userId === i.user.id;
+
+  const l = links()[userId];
+  if (!l) {
+    return i.reply({ content: self ? 'You are not verified.' : 'That member is not verified.', flags: EPHEMERAL });
+  }
+
+  await i.deferReply({ flags: EPHEMERAL });
+  delete links()[userId];
+  delete pendingVerify()[userId];
+  save();
+  await removeVerified(userId);
+  console.log(`[unlink] ${i.user.tag} (${i.user.id}) unlinked ${userId} (Roblox ${l.robloxName})`);
+  return i.editReply(
+    self
+      ? `Your account was unlinked from \`${l.robloxName}\`. Run \`/verify\` to link again.`
+      : `<@${userId}> was unlinked from \`${l.robloxName}\`.`,
+  );
+}
+
+/* ---------------- /background-check ---------------- */
+
+const canBgCheck = (member) => isMgmt(member);
+
+// every server the bot is in that this user is also a member of
+async function sharedServers(userId) {
+  const out = [];
+  for (const g of [...client.guilds.cache.values()].slice(0, 50)) {
+    const m = await g.members.fetch(userId).catch(() => null);
+    if (m) out.push(g);
+  }
+  return out;
+}
+
+function buildBgCheck(d) {
+  const { duser, gm, link, prof, robloxId, avatar, friends, followers, following, groups, history, servers, guildId } = d;
+  const blocks = [];
+
+  // ---- Discord ----
+  if (duser) {
+    blocks.push(
+      `### Discord\n` +
+        `> **User:** <@${duser.id}> (\`${clean(duser.username, 40)}\`)\n` +
+        `> **Account Created:** <t:${unix(duser.createdTimestamp)}:D> (<t:${unix(duser.createdTimestamp)}:R>)\n` +
+        `> **In This Server:** ${gm?.joinedTimestamp ? `Yes, joined <t:${unix(gm.joinedTimestamp)}:R>` : 'No'}\n` +
+        `> **Verified:** ${link ? `Yes, linked <t:${unix(link.linkedAt)}:R>` : 'No'}`,
+    );
+  } else {
+    blocks.push('### Discord\n> No Discord account is linked to this Roblox account.');
+  }
+
+  // ---- Roblox ----
+  if (!robloxId) {
+    blocks.push('### Roblox\n> This member has not verified a Roblox account.');
+  } else if (!prof) {
+    blocks.push(`### Roblox\n> **User ID:** \`${robloxId}\`\n> Roblox details could not be loaded right now.`);
+  } else {
+    const created = Date.parse(prof.created);
+    const ageDays = Number.isFinite(created) ? Math.floor((Date.now() - created) / 86_400_000) : null;
+    const flags = [];
+    if (prof.isBanned) flags.push('Roblox account is banned');
+    if (ageDays !== null && ageDays < 30) flags.push(`Account is only ${ageDays} day${ageDays === 1 ? '' : 's'} old`);
+
+    const lines = [
+      `### Roblox`,
+      `> **Username:** [\`${clean(prof.name, 40)}\`](https://www.roblox.com/users/${prof.id}/profile)`,
+      `> **Display Name:** \`${clean(prof.displayName, 40)}\``,
+      `> **User ID:** \`${prof.id}\``,
+    ];
+    if (Number.isFinite(created)) lines.push(`> **Account Created:** <t:${unix(created)}:D> (<t:${unix(created)}:R>)`);
+    lines.push(`> **Banned:** ${prof.isBanned ? 'Yes' : 'No'}`);
+    lines.push(
+      `> **Friends:** \`${friends ?? '?'}\` · **Followers:** \`${followers ?? '?'}\` · **Following:** \`${following ?? '?'}\``,
+    );
+    if (history?.length) lines.push(`> **Previous Usernames:** ${history.map((n) => `\`${clean(n, 30)}\``).join(', ')}`);
+    if (prof.description) lines.push(`> **About:** ${clean(prof.description, 150)}`);
+    if (flags.length) lines.push(`> **Flags:** ${flags.join(' · ')}`);
+    blocks.push(lines.join('\n'));
+
+    // ---- groups ----
+    if (groups) {
+      let body = '';
+      let shown = 0;
+      for (const g of groups) {
+        const line = `> \`${clean(g.group?.name, 40)}\` · ${clean(g.role?.name, 30)}\n`;
+        if (body.length + line.length > 1200) break;
+        body += line;
+        shown++;
+      }
+      if (shown < groups.length) body += `-# …and ${groups.length - shown} more`;
+      blocks.push(`### Roblox Groups (${groups.length})\n${body || '> Not in any groups.'}`);
+    } else {
+      blocks.push('### Roblox Groups\n> Could not be loaded right now.');
+    }
+  }
+
+  const container = shell(cfg.color, '');
+  avatarSection(container, avatar, text('## Background Check'), text(blocks[0]));
+  for (const b of blocks.slice(1)) {
+    container.addSeparatorComponents(divider());
+    container.addTextDisplayComponents(text(b));
+  }
+  container.addSeparatorComponents(divider()).addTextDisplayComponents(footerLine(Date.now()));
+  return container;
+}
+
+async function logBgCheck(i, discordId, robloxId) {
+  console.log(
+    `[background-check] ${i.user.tag} (${i.user.id}) checked discord=${discordId ?? '-'} roblox=${robloxId ?? '-'}`,
+  );
+  if (!cfg.bgLogChannelId) return;
+  try {
+    const ch = await client.channels.fetch(cfg.bgLogChannelId);
+    const c = new ContainerBuilder()
+      .setAccentColor(cfg.color)
+      .addTextDisplayComponents(
+        text(
+          `### Background Check Log\n> <@${i.user.id}> ran a background check on ${
+            discordId ? `<@${discordId}>` : 'an unlinked account'
+          }${robloxId ? ` (Roblox ID \`${robloxId}\`)` : ''} · <t:${unix(Date.now())}:T>`,
+        ),
+      );
+    await ch.send({ components: [c], flags: V2, allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.error('[bgcheck log]', err.message);
+  }
+}
+
+// every server we know the member is in: their verified list + any server this bot shares with them
+function mergeServers(link, shared) {
+  const map = new Map();
+  for (const g of link?.guilds || []) map.set(g.id, { id: g.id, name: g.name, owner: !!g.owner });
+  for (const g of shared || []) if (!map.has(g.id)) map.set(g.id, { id: g.id, name: g.name });
+  return [...map.values()].sort((a, b) => String(a.name).localeCompare(String(b.name)));
+}
+
+// the full server list as one or more cards (Discord limits how much text one message can hold)
+function serverCards(servers, link, guildId) {
+  const footnote = '-# Only servers this bot is also in can be seen.';
+
+  const lines = servers.map(
+    (g) => `> ${clean(g.name, 60)}${g.owner ? ' *(owner)*' : ''}${g.id === guildId ? ' *(this server)*' : ''} · \`${g.id}\``,
+  );
+  const pages = [];
+  let cur = '';
+  for (const l of lines) {
+    if ((cur + l).length > 3200) {
+      pages.push(cur);
+      cur = '';
+    }
+    cur += `${l}\n`;
+  }
+  if (cur) pages.push(cur);
+  if (!pages.length) pages.push('> None found.\n');
+
+  return pages.slice(0, 6).map((body, n, arr) =>
+    shell(cfg.color, '').addTextDisplayComponents(
+      text(
+        `### Discord Servers (${servers.length})${arr.length > 1 ? ` · ${n + 1}/${arr.length}` : ''}\n${body}${
+          n === arr.length - 1 ? footnote : ''
+        }`,
+      ),
+    ),
+  );
+}
+
+async function handleBackgroundCheck(i) {
+  if (!canBgCheck(i.member)) {
+    return i.reply({ content: 'You do not have permission to run background checks.', flags: EPHEMERAL });
+  }
+  const member = i.options.getUser('member');
+  const username = i.options.getString('username')?.trim();
+  if (!member && !username) {
+    return i.reply({ content: 'Give me either a Discord member or a Roblox username.', flags: EPHEMERAL });
+  }
+
+  await i.deferReply({ flags: EPHEMERAL });
+
+  let discordId = null;
+  let robloxId = null;
+  let link = null;
+
+  if (member) {
+    discordId = member.id;
+    link = links()[member.id] || null;
+    robloxId = link?.robloxId ?? null;
+  } else {
+    let u;
+    try {
+      u = await robloxLookup(username);
+    } catch (err) {
+      console.error('[bgcheck roblox]', err.message);
+      return i.editReply('I could not reach Roblox right now. Try again in a moment.');
+    }
+    if (!u) return i.editReply(`I couldn't find a Roblox user named \`${clean(username, 40)}\`.`);
+    robloxId = u.id;
+    const hit = linkByRoblox(u.id);
+    if (hit) {
+      discordId = hit[0];
+      link = hit[1];
+    }
+  }
+
+  const [prof, friends, followers, following, groups, history, avatar, duser, gm, shared] = await Promise.all([
+    robloxId ? robloxProfile(robloxId) : null,
+    robloxId ? rbxJson(`https://friends.roblox.com/v1/users/${robloxId}/friends/count`) : null,
+    robloxId ? rbxJson(`https://friends.roblox.com/v1/users/${robloxId}/followers/count`) : null,
+    robloxId ? rbxJson(`https://friends.roblox.com/v1/users/${robloxId}/followings/count`) : null,
+    robloxId ? rbxJson(`https://groups.roblox.com/v2/users/${robloxId}/groups/roles`) : null,
+    robloxId ? rbxJson(`https://users.roblox.com/v1/users/${robloxId}/username-history?limit=10&sortOrder=Desc`) : null,
+    robloxId ? robloxAvatar(robloxId) : null,
+    discordId ? client.users.fetch(discordId).catch(() => null) : null,
+    discordId ? i.guild.members.fetch(discordId).catch(() => null) : null,
+    discordId ? sharedServers(discordId) : null,
+  ]);
+
+  await logBgCheck(i, discordId, robloxId);
+
+  await i.editReply({
+    components: [
+      buildBgCheck({
+        duser,
+        gm,
+        link,
+        prof,
+        robloxId,
+        avatar,
+        friends: friends?.count,
+        followers: followers?.count,
+        following: following?.count,
+        groups: Array.isArray(groups?.data) ? groups.data : null,
+        history: Array.isArray(history?.data) ? history.data.map((x) => x.name) : null,
+      }),
+    ],
+    flags: V2,
+    allowedMentions: { parse: [] },
+  });
+
+  // every server they are in, as extra private cards underneath
+  if (discordId) {
+    for (const card of serverCards(mergeServers(link, shared), link, i.guildId)) {
+      await i.followUp({ components: [card], flags: V2 | EPHEMERAL, allowedMentions: { parse: [] } });
+    }
+  }
+}
+
+// New members get the unverified role (or, if they verified before, are re-verified automatically)
+client.on('guildMemberAdd', async (m) => {
+  try {
+    if (m.guild.id !== cfg.guildId || m.user.bot) return;
+    if (state.quarantine?.[m.id]) return; // quarantined members are handled by the moderation section
+    const l = links()[m.id];
+    if (l) {
+      await applyVerified(m.id, l);
+      return;
+    }
+    if (vRoles().unverified) await m.roles.add(vRoles().unverified, 'Awaiting verification');
+  } catch (err) {
+    console.error('[member add]', err.message);
+  }
+});
+
+/* ---------------- buttons ---------------- */
+
+async function handleVote(i) {
+  const v = state.vote;
+  if (!v || !v.open || v.messageId !== i.message.id) {
+    return i.reply({ content: 'This vote has closed.', flags: EPHEMERAL });
+  }
+  const idx = v.voters.indexOf(i.user.id);
+  if (idx === -1) v.voters.push(i.user.id);
+  else v.voters.splice(idx, 1);
+  save();
+  return i.update({ components: buildVote(v), flags: V2 });
+}
+
+/* ---------------- events ---------------- */
+
+client.on('interactionCreate', async (i) => {
+  try {
+    if (i.isChatInputCommand()) {
+      if (i.commandName === 'session') return await handleSession(i);
+      if (i.commandName === 'ingame-players') return await handleIngamePlayers(i);
+      if (i.commandName === 'player-view') return await handlePlayerView(i);
+      if (i.commandName === 'say') return await handleSay(i);
+      if (i.commandName === 'erlc-command') return await handleErlcCommand(i);
+      if (i.commandName === 'infraction') return await handleCase(i, 'infraction');
+      if (i.commandName === 'promotion') return await handleCase(i, 'promotion');
+      if (i.commandName === 'verify') return await handleVerify(i);
+      if (i.commandName === 'unlink') return await handleUnlink(i);
+      if (i.commandName === 'background-check') return await handleBackgroundCheck(i);
+    }
+    if (i.isButton()) {
+      if (i.customId === 'session_vote') return await handleVote(i);
+      if (i.customId.startsWith('verify_')) return await handleVerifyButton(i);
+      if (i.customId.startsWith('case_revoke:')) return await handleCaseRevokeButton(i);
+    }
+    if (i.isModalSubmit() && i.customId.startsWith('case_revoke_modal:')) {
+      return await handleCaseRevokeModal(i);
+    }
+  } catch (err) {
+    console.error('[interaction]', err);
+    const payload = { content: 'Something went wrong. Check the bot console.', flags: EPHEMERAL };
+    if (i.deferred || i.replied) i.followUp(payload).catch(() => {});
+    else i.reply(payload).catch(() => {});
+  }
+});
+
+client.once('clientReady', async () => {
+  console.log(`Logged in as ${client.user.tag}`);
+  console.log(`Running index.js build: ER:LC API v2 (${ERLC_BASE}) | file: ${__filename}`);
+  loadState();
+  state.verify ||= {};
+  state.verify.links ||= {};
+  state.verify.pending ||= {};
+  state.verify.roles ||= {};
+
+  let guild;
+  try {
+    guild = await client.guilds.fetch(cfg.guildId);
+  } catch (err) {
+    console.error(`\nCould not find a server with GUILD_ID=${cfg.guildId} (${err.message}).`);
+    const list = [...client.guilds.cache.values()];
+    if (list.length) {
+      console.error('The bot is currently in these servers, copy the right ID into GUILD_ID:');
+      for (const g of list) console.error(`  ${g.name}  ->  ${g.id}`);
+    } else {
+      console.error('The bot is not in any server yet. Invite it first, then restart.');
+    }
+    process.exit(1);
+  }
+  if (!cfg.pingRoleIds.length) {
+    console.error(`[ping] SESSION_PING_ROLE_ID has no valid role ID: "${env('SESSION_PING_ROLE_ID')}"`);
+  }
+  for (const id of cfg.pingRoleIds) {
+    if (!(await guild.roles.fetch(id).catch(() => null))) {
+      console.error(`[ping] SESSION_PING_ROLE_ID ${id} is not a role in this server`);
+    }
+  }
+  await guild.commands.set(commands);
+  await ensureVerifyRoles(guild);
+  console.log('Slash commands registered');
+
+  try {
+    await guild.members.fetch(); // keeps role counts accurate via the cache
+    console.log('Members cached');
+  } catch (err) {
+    console.error(
+      'Could not fetch members. Enable the "Server Members Intent" in the Developer Portal.\n',
+      err.message,
+    );
+  }
+
+  const loop = async () => {
+    try {
+      await refreshPanel();
+    } catch (err) {
+      console.error('[panel loop]', err.message);
+    } finally {
+      setTimeout(loop, cfg.intervalMs);
+    }
+  };
+  loop();
+  startProofWatcher();
+  startLogWatcher();
+});
+
+
+/* ================================================================== */
+/* MODERATION + QUARANTINE                                           */
+/* ================================================================== */
+
+/**
+ * MODERATION + QUARANTINE
+ *
+ * Prefix commands : !systemq @user [reason]     !systemunq @user [reason]
+ * Slash commands  : /warn /kick /ban /unban /timeout /untimeout /purge /slowmode /lock /unlock
+ *                   /nick /role /modlogs /delcase /note /quarantine /unquarantine
+ */
+function setupModeration(ctx) {
+  const {
+    client, state, save, cfg, commands,
+    shell, text, divider, fieldBlock, footerLine, avatarSection,
+    oneLine, unix, fmtDur, clean, isMgmt, V2, EPHEMERAL,
+  } = ctx;
+
+  /* ---------------- config ---------------- */
+
+  const env = (k, d = '') => (process.env[k] ?? d).trim();
+  const csv = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
+
+  const mcfg = {
+    prefix: env('COMMAND_PREFIX', '!') || '!',
+    quarantineRoleId: env('QUARANTINE_ROLE_ID'),
+    quarantineBypassRoleIds: csv(env('QUARANTINE_BYPASS_ROLE_IDS')),
+    modLogChannelId: env('MOD_LOG_CHANNEL_ID'),
+    modRoleIds: csv(env('MOD_ROLE_IDS')),
+    bannerUrl: env('MOD_BANNER_URL'),
+    dm: env('DM_ON_MOD', 'true').toLowerCase() !== 'false',
+    appealText: env('MOD_APPEAL_TEXT'),
+  };
+
+  // state (never cache these arrays, loadState() replaces them)
+  state.modcases ||= [];
+  state.quarantine ||= {};
+  state.tempbans ||= [];
+
+  /* ---------------- helpers ---------------- */
+
+  // management (MGMT_ROLE_IDS / administrators) or anyone with a MOD_ROLE_IDS role
+  const canModerate = (member) => isMgmt(member) || mcfg.modRoleIds.some((id) => member.roles.cache.has(id));
+
+  function parseSpan(str) {
+    const m = /^(\d+)\s*(s|m|h|d|w)$/i.exec(String(str ?? '').trim());
+    if (!m) return null;
+    const mult = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 }[m[2].toLowerCase()];
+    return Number(m[1]) * mult;
+  }
+
+  function fmtSpan(ms) {
+    const d = Math.floor(ms / 86_400_000);
+    const h = Math.floor((ms % 86_400_000) / 3_600_000);
+    const m = Math.floor((ms % 3_600_000) / 60_000);
+    const p = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+    const parts = [];
+    if (d) parts.push(p(d, 'day'));
+    if (h) parts.push(p(h, 'hour'));
+    if (m) parts.push(p(m, 'minute'));
+    return parts.length ? parts.join(' ') : fmtDur(ms);
+  }
+
+  const dmNote = (r) =>
+    r === true ? ' The member was sent a DM.' : r === false ? " I couldn't DM them (their DMs are closed)." : '';
+
+  const MOD_STYLE = {
+    warn: { label: 'Warning', color: 0xf1c40f },
+    kick: { label: 'Kick', color: 0xe67e22 },
+    ban: { label: 'Ban', color: 0xc0392b },
+    unban: { label: 'Unban', color: 0x2ecc71 },
+    timeout: { label: 'Timeout', color: 0xe67e22 },
+    untimeout: { label: 'Timeout Removed', color: 0x2ecc71 },
+    quarantine: { label: 'Quarantine', color: 0x8e1b1b },
+    unquarantine: { label: 'Quarantine Lifted', color: 0x2ecc71 },
+    note: { label: 'Staff Note', color: 0x5865f2 },
+  };
+
+  const MOD_DM = {
+    warn: ['You have been warned', (g) => `You have received a warning in **${g}**.`],
+    kick: ['You have been kicked', (g) => `You have been kicked from **${g}**.`],
+    ban: ['You have been banned', (g) => `You have been banned from **${g}**.`],
+    timeout: ['You have been timed out', (g) => `You have been timed out in **${g}**.`],
+    untimeout: ['Your timeout was removed', (g) => `Your timeout in **${g}** has been removed.`],
+    quarantine: [
+      'You have been quarantined',
+      (g) =>
+        `Your roles in **${g}** have been removed and you have been placed in quarantine. Please wait for a member of staff to review your case, and do not leave the server.`,
+    ],
+    unquarantine: [
+      'Your quarantine has been lifted',
+      (g) => `Your quarantine in **${g}** has ended and your roles have been restored.`,
+    ],
+  };
+  const APPEALABLE = new Set(['warn', 'kick', 'ban', 'timeout', 'quarantine']);
+
+  function newModId() {
+    let id;
+    do {
+      id = require('crypto').randomBytes(3).toString('hex').toUpperCase();
+    } while (
+      state.modcases.some((c) => c.id === id) ||
+      (state.cases || []).some((c) => c.id === id)
+    );
+    return id;
+  }
+
+  function makeCase({ type, userId, modId, reason, durationMs = null, expiresAt = null }) {
+    const c = {
+      id: newModId(),
+      type,
+      userId,
+      modId,
+      reason: oneLine(reason || 'No reason provided', 500),
+      durationMs,
+      expiresAt,
+      createdAt: Date.now(),
+      voided: false,
+    };
+    state.modcases.push(c);
+    save();
+    return c;
+  }
+
+  const dropCase = (c) => {
+    state.modcases = state.modcases.filter((x) => x !== c);
+    save();
+  };
+
+  /* ---------------- UI ---------------- */
+
+  function buildModCard(c) {
+    const st = MOD_STYLE[c.type];
+    const fields = [
+      ['Member', `<@${c.userId}> (\`${c.userId}\`)`],
+      ['Moderator', c.modId === 'system' ? 'System (automatic)' : `<@${c.modId}>`],
+      ['Reason', c.reason],
+    ];
+    if (c.durationMs) fields.push(['Duration', fmtSpan(c.durationMs)]);
+    if (c.expiresAt) fields.push(['Expires', `<t:${unix(c.expiresAt)}:R>`]);
+    fields.push(['Case ID', `\`${c.id}\``]);
+
+    return shell(st.color, mcfg.bannerUrl)
+      .addTextDisplayComponents(text(`## ${st.label}`))
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(text(fieldBlock(fields)))
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(footerLine(c.createdAt));
+  }
+
+  function buildModDm(c, guildName) {
+    const [title, intro] = MOD_DM[c.type];
+    const fields = [['Reason', c.reason]];
+    if (c.durationMs) fields.push(['Duration', fmtSpan(c.durationMs)]);
+    if (c.expiresAt) fields.push(['Expires', `<t:${unix(c.expiresAt)}:R>`]);
+    fields.push(['Case ID', `\`${c.id}\``]);
+
+    const container = shell(MOD_STYLE[c.type].color, mcfg.bannerUrl)
+      .addTextDisplayComponents(text(`## ${title}\n${intro(guildName)}`))
+      .addSeparatorComponents(divider(true))
+      .addTextDisplayComponents(text(fieldBlock(fields)));
+    if (mcfg.appealText && APPEALABLE.has(c.type)) {
+      container.addSeparatorComponents(divider()).addTextDisplayComponents(text(`-# ${mcfg.appealText}`));
+    }
+    container.addSeparatorComponents(divider()).addTextDisplayComponents(footerLine(c.createdAt));
+    return [container];
+  }
+
+  function buildHistory(user, list) {
+    const warns = list.filter((c) => c.type === 'warn' && !c.voided).length;
+    const container = shell(cfg.color, '');
+    avatarSection(
+      container,
+      user.displayAvatarURL({ extension: 'png', size: 256 }),
+      text('## Moderation History'),
+      text(`> **Member:** <@${user.id}>\n> **Cases:** \`${list.length}\` · **Active Warnings:** \`${warns}\``),
+    );
+    container.addSeparatorComponents(divider());
+    if (!list.length) {
+      container.addTextDisplayComponents(text('> No moderation records for this member.'));
+      return container;
+    }
+    const shown = list.slice(0, 10);
+    const body = shown
+      .map((c) => {
+        const reason = c.reason.length > 90 ? `${c.reason.slice(0, 87)}...` : c.reason;
+        return `**\`${c.id}\`** · ${MOD_STYLE[c.type].label} · <t:${unix(c.createdAt)}:d>${c.voided ? ' · *voided*' : ''}\n> ${reason}`;
+      })
+      .join('\n');
+    container.addTextDisplayComponents(text(body));
+    if (list.length > shown.length) {
+      container.addTextDisplayComponents(text(`-# Showing the latest ${shown.length} of ${list.length} cases`));
+    }
+    return container;
+  }
+
+  /* ---------------- DM + log ---------------- */
+
+  async function dmModUser(userId, components) {
+    if (!mcfg.dm) return null;
+    try {
+      const user = await client.users.fetch(userId);
+      await user.send({ components, flags: V2, allowedMentions: { parse: [] } });
+      return true;
+    } catch (err) {
+      console.error(`[mod dm] ${userId}: ${err.message}`);
+      return false;
+    }
+  }
+
+  async function sendLog(components) {
+    if (!mcfg.modLogChannelId) return;
+    try {
+      const ch = await client.channels.fetch(mcfg.modLogChannelId);
+      await ch.send({ components, flags: V2, allowedMentions: { parse: [] } });
+    } catch (err) {
+      console.error('[mod log]', err.message);
+    }
+  }
+
+  const logCase = (c) => sendLog([buildModCard(c)]);
+  const logLine = (title, body, color = cfg.color) =>
+    sendLog([new ContainerBuilder().setAccentColor(color).addTextDisplayComponents(text(`### ${title}\n${body}`))]);
+
+  // DM the member for this case (if that type has one)
+  const dmCase = (c, guild) => (MOD_DM[c.type] ? dmModUser(c.userId, buildModDm(c, guild.name)) : null);
+
+  /* ---------------- safety checks ---------------- */
+
+  // kind: 'kick' | 'ban' | 'timeout' | 'manage' | undefined (only hierarchy)
+  function guardTarget(actor, target, kind) {
+    const g = target.guild;
+    if (target.id === actor.id) return 'You cannot do that to yourself.';
+    if (target.id === client.user.id) return 'I cannot do that to myself.';
+    if (target.id === g.ownerId) return 'You cannot do that to the server owner.';
+    // Moderators (MOD_ROLE_IDS) and management skip the "their role is higher than yours" rule.
+    // The owner / self / bot protections above and the bot's own role position still apply.
+    if (
+      actor.id !== g.ownerId &&
+      !canModerate(actor) &&
+      actor.roles.highest.position <= target.roles.highest.position
+    ) {
+      return 'That member has a role equal to or higher than your highest role.';
+    }
+    const ok = { kick: target.kickable, ban: target.bannable, timeout: target.moderatable, manage: target.manageable }[kind];
+    if (kind && !ok) {
+      return 'I cannot do that. Their top role is above (or equal to) mine, or I am missing the permission.';
+    }
+    return null;
+  }
+
+  /* ---------------- quarantine ---------------- */
+
+  async function quarantineMember(guild, actor, target, reason) {
+    if (!mcfg.quarantineRoleId) return { err: 'Set QUARANTINE_ROLE_ID in the .env first.' };
+    const role = await guild.roles.fetch(mcfg.quarantineRoleId).catch(() => null);
+    if (!role) return { err: 'The quarantine role from the .env does not exist in this server.' };
+    if (!role.editable) {
+      return { err: 'I cannot assign the quarantine role. Give me Manage Roles and move my role above it.' };
+    }
+    if (state.quarantine[target.id]) return { err: 'That member is already quarantined.' };
+    if (mcfg.quarantineBypassRoleIds.some((id) => target.roles.cache.has(id))) {
+      return { err: 'That member has a quarantine bypass role and cannot be quarantined.' };
+    }
+    const guard = guardTarget(actor, target, 'manage');
+    if (guard) return { err: guard };
+
+    const member = await guild.members.fetch({ user: target.id, force: true });
+    const myTop = guild.members.me.roles.highest.position;
+    const removable = [];
+    const keep = [];
+    for (const r of member.roles.cache.values()) {
+      if (r.id === guild.id || r.id === role.id) continue;
+      if (r.managed || r.position >= myTop) keep.push(r);
+      else removable.push(r);
+    }
+
+    try {
+      await member.roles.set([...keep.map((r) => r.id), role.id], `Quarantined by ${actor.user.tag}: ${reason}`);
+    } catch (err) {
+      console.error('[quarantine]', err.message);
+      return { err: 'I could not change that member\'s roles. Check my permissions and role position.' };
+    }
+
+    state.quarantine[target.id] = { roles: removable.map((r) => r.id), by: actor.id, reason, at: Date.now() };
+    const c = makeCase({ type: 'quarantine', userId: target.id, modId: actor.id, reason });
+    const dm = await dmCase(c, guild);
+    await logCase(c);
+    return { ok: true, c, dm, removed: removable.length, stuck: keep.filter((r) => !r.managed).length };
+  }
+
+  async function unquarantineMember(guild, actor, targetId, reason) {
+    const q = state.quarantine[targetId];
+    if (!q) return { err: 'That member is not quarantined.' };
+
+    const member = await guild.members.fetch(targetId).catch(() => null);
+    let restored = 0;
+    if (member) {
+      const guard = guardTarget(actor, member, 'manage');
+      if (guard) return { err: guard };
+      const keepNow = member.roles.cache
+        .filter((r) => r.id !== guild.id && r.id !== mcfg.quarantineRoleId)
+        .map((r) => r.id);
+      const back = q.roles.filter((id) => {
+        const r = guild.roles.cache.get(id);
+        return r && r.editable && !keepNow.includes(id);
+      });
+      try {
+        await member.roles.set([...new Set([...keepNow, ...back])], `Quarantine lifted by ${actor.user.tag}`);
+        restored = back.length;
+      } catch (err) {
+        console.error('[unquarantine]', err.message);
+        return { err: 'I could not restore that member\'s roles. Check my permissions and role position.' };
+      }
+    }
+
+    delete state.quarantine[targetId];
+    save();
+    const c = makeCase({ type: 'unquarantine', userId: targetId, modId: actor.id, reason });
+    const dm = member ? await dmCase(c, guild) : null;
+    await logCase(c);
+    return { ok: true, c, dm, restored, left: !member };
+  }
+
+  const quarantineText = (id, r) =>
+    r.err ||
+    `<@${id}> has been quarantined. ${r.removed} role${r.removed === 1 ? '' : 's'} removed. Case \`${r.c.id}\`.` +
+      (r.stuck ? ` ${r.stuck} role${r.stuck === 1 ? '' : 's'} could not be removed because they are above my role.` : '') +
+      dmNote(r.dm);
+
+  const unquarantineText = (id, r) =>
+    r.err ||
+    (r.left
+      ? `<@${id}> is no longer in the server, so their quarantine record was cleared. Case \`${r.c.id}\`.`
+      : `<@${id}> was released from quarantine. ${r.restored} role${r.restored === 1 ? '' : 's'} restored. Case \`${r.c.id}\`.${dmNote(r.dm)}`);
+
+  /* ---------------- slash command definitions ---------------- */
+
+  const U = (o, name = 'member', d = 'Member', req = true) => o.setName(name).setDescription(d).setRequired(req);
+  const R = (o, req = false) => o.setName('reason').setDescription('Reason').setRequired(req).setMaxLength(500);
+  const TEXT_CH = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
+
+  commands.push(
+    new SlashCommandBuilder()
+      .setName('warn')
+      .setDescription('Warn a member')
+      .addUserOption((o) => U(o))
+      .addStringOption((o) => R(o, true))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('kick')
+      .setDescription('Kick a member from the server')
+      .addUserOption((o) => U(o))
+      .addStringOption((o) => R(o, true))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('ban')
+      .setDescription('Ban a user (optionally for a limited time)')
+      .addUserOption((o) => U(o, 'member', 'User to ban'))
+      .addStringOption((o) => R(o, true))
+      .addStringOption((o) =>
+        o.setName('duration').setDescription('Temporary ban length, e.g. 12h, 7d, 2w (blank = permanent)').setMaxLength(10),
+      )
+      .addIntegerOption((o) =>
+        o.setName('delete_days').setDescription('Days of their messages to delete (0-7)').setMinValue(0).setMaxValue(7),
+      )
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('unban')
+      .setDescription('Unban a user by ID')
+      .addStringOption((o) => o.setName('user_id').setDescription('User ID').setRequired(true).setMaxLength(20))
+      .addStringOption((o) => R(o))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('timeout')
+      .setDescription('Time a member out')
+      .addUserOption((o) => U(o))
+      .addStringOption((o) =>
+        o.setName('duration').setDescription('Length, e.g. 10m, 2h, 1d (max 28d)').setRequired(true).setMaxLength(10),
+      )
+      .addStringOption((o) => R(o, true))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('untimeout')
+      .setDescription('Remove a member\'s timeout')
+      .addUserOption((o) => U(o))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('purge')
+      .setDescription('Bulk delete messages in this channel')
+      .addIntegerOption((o) =>
+        o.setName('amount').setDescription('How many messages (1-100)').setRequired(true).setMinValue(1).setMaxValue(100),
+      )
+      .addUserOption((o) => U(o, 'member', 'Only delete messages from this user', false))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('slowmode')
+      .setDescription('Set a channel\'s slowmode')
+      .addIntegerOption((o) =>
+        o.setName('seconds').setDescription('Seconds between messages (0 = off)').setRequired(true).setMinValue(0).setMaxValue(21600),
+      )
+      .addChannelOption((o) =>
+        o.setName('channel').setDescription('Channel (default: this one)').addChannelTypes(...TEXT_CH),
+      )
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('lock')
+      .setDescription('Stop @everyone from sending messages in a channel')
+      .addChannelOption((o) =>
+        o.setName('channel').setDescription('Channel (default: this one)').addChannelTypes(...TEXT_CH),
+      )
+      .addStringOption((o) => R(o))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('unlock')
+      .setDescription('Let @everyone send messages in a channel again')
+      .addChannelOption((o) =>
+        o.setName('channel').setDescription('Channel (default: this one)').addChannelTypes(...TEXT_CH),
+      )
+      .addStringOption((o) => R(o))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('nick')
+      .setDescription('Change or reset a member\'s nickname')
+      .addUserOption((o) => U(o))
+      .addStringOption((o) => o.setName('nickname').setDescription('New nickname (blank = reset)').setMaxLength(32))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('role')
+      .setDescription('Add or remove a role')
+      .addSubcommand((s) =>
+        s
+          .setName('add')
+          .setDescription('Give a member a role')
+          .addUserOption((o) => U(o))
+          .addRoleOption((o) => o.setName('role').setDescription('Role').setRequired(true)),
+      )
+      .addSubcommand((s) =>
+        s
+          .setName('remove')
+          .setDescription('Take a role from a member')
+          .addUserOption((o) => U(o))
+          .addRoleOption((o) => o.setName('role').setDescription('Role').setRequired(true)),
+      )
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('modlogs')
+      .setDescription('View all moderation cases for a member')
+      .addUserOption((o) => U(o, 'member', 'Member or user'))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('delcase')
+      .setDescription('Void a moderation case (for example a warning)')
+      .addStringOption((o) => o.setName('case').setDescription('Case ID').setRequired(true).setMaxLength(12))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('note')
+      .setDescription('Add a private staff note to a member\'s record')
+      .addUserOption((o) => U(o))
+      .addStringOption((o) => o.setName('note').setDescription('The note').setRequired(true).setMaxLength(500))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('quarantine')
+      .setDescription('Remove all of a member\'s roles and give them the quarantine role')
+      .addUserOption((o) => U(o))
+      .addStringOption((o) => R(o))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('unquarantine')
+      .setDescription('Release a member from quarantine and restore their roles')
+      .addUserOption((o) => U(o))
+      .addStringOption((o) => R(o))
+      .toJSON(),
+  );
+
+  const MOD_COMMANDS = new Set([
+    'warn', 'kick', 'ban', 'unban', 'timeout', 'untimeout', 'purge', 'slowmode', 'lock', 'unlock',
+    'nick', 'role', 'modlogs', 'delcase', 'note', 'quarantine', 'unquarantine',
+  ]);
+
+  /* ---------------- slash handler ---------------- */
+
+  async function handleMod(i) {
+    if (!canModerate(i.member)) {
+      return i.reply({ content: 'You do not have permission to use moderation commands.', flags: EPHEMERAL });
+    }
+    // /role is management only (MOD_ROLE_IDS is not enough)
+    if (i.commandName === 'role' && !isMgmt(i.member)) {
+      return i.reply({ content: 'Only management can add or remove roles.', flags: EPHEMERAL });
+    }
+
+    await i.deferReply({ flags: EPHEMERAL });
+
+    const guild = i.guild;
+    const reply = (content) => i.editReply({ content, allowedMentions: { parse: [] } });
+    const reasonOf = () => oneLine(i.options.getString('reason') || 'No reason provided', 500);
+    const needMember = async (user, kind) => {
+      const m = await guild.members.fetch(user.id).catch(() => null);
+      if (!m) return { err: 'That user is not in the server.' };
+      const err = guardTarget(i.member, m, kind);
+      return err ? { err } : { m };
+    };
+    const channelOpt = () => i.options.getChannel('channel') ?? i.channel;
+
+    switch (i.commandName) {
+      case 'warn': {
+        const user = i.options.getUser('member', true);
+        const r = await needMember(user);
+        if (r.err) return reply(r.err);
+        const c = makeCase({ type: 'warn', userId: user.id, modId: i.user.id, reason: reasonOf() });
+        const dm = await dmCase(c, guild);
+        await logCase(c);
+        const n = state.modcases.filter((x) => x.userId === user.id && x.type === 'warn' && !x.voided).length;
+        return reply(`<@${user.id}> was warned. Case \`${c.id}\` (${n} active warning${n === 1 ? '' : 's'}).${dmNote(dm)}`);
+      }
+
+      case 'kick': {
+        const user = i.options.getUser('member', true);
+        const r = await needMember(user, 'kick');
+        if (r.err) return reply(r.err);
+        const c = makeCase({ type: 'kick', userId: user.id, modId: i.user.id, reason: reasonOf() });
+        const dm = await dmCase(c, guild); // must be sent before they are removed
+        try {
+          await r.m.kick(`${i.user.tag}: ${c.reason}`);
+        } catch (err) {
+          console.error('[kick]', err.message);
+          dropCase(c);
+          return reply('I could not kick that member. Check my permissions and role position.');
+        }
+        await logCase(c);
+        return reply(`<@${user.id}> was kicked. Case \`${c.id}\`.${dmNote(dm)}`);
+      }
+
+      case 'ban': {
+        const user = i.options.getUser('member', true);
+        const durStr = i.options.getString('duration');
+        const durMs = durStr ? parseSpan(durStr) : null;
+        if (durStr && !durMs) return reply('Invalid duration. Use something like `12h`, `7d` or `2w`.');
+
+        const member = await guild.members.fetch(user.id).catch(() => null);
+        if (member) {
+          const err = guardTarget(i.member, member, 'ban');
+          if (err) return reply(err);
+        } else if (user.id === i.user.id || user.id === client.user.id) {
+          return reply('You cannot do that.');
+        }
+
+        const c = makeCase({
+          type: 'ban',
+          userId: user.id,
+          modId: i.user.id,
+          reason: reasonOf(),
+          durationMs: durMs,
+          expiresAt: durMs ? Date.now() + durMs : null,
+        });
+        const dm = await dmCase(c, guild);
+        try {
+          await guild.members.ban(user.id, {
+            deleteMessageSeconds: (i.options.getInteger('delete_days') ?? 0) * 86_400,
+            reason: `${i.user.tag}: ${c.reason}`,
+          });
+        } catch (err) {
+          console.error('[ban]', err.message);
+          dropCase(c);
+          return reply('I could not ban that user. Check my permissions and role position.');
+        }
+        if (durMs) {
+          state.tempbans.push({ userId: user.id, until: c.expiresAt, caseId: c.id });
+          save();
+        }
+        await logCase(c);
+        return reply(
+          `<@${user.id}> was banned${durMs ? ` for ${fmtSpan(durMs)}` : ''}. Case \`${c.id}\`.${dmNote(dm)}`,
+        );
+      }
+
+      case 'unban': {
+        const id = i.options.getString('user_id', true).trim();
+        if (!/^\d{17,20}$/.test(id)) return reply('Give me a valid user ID.');
+        const ban = await guild.bans.fetch(id).catch(() => null);
+        if (!ban) return reply('That user is not banned.');
+        try {
+          await guild.members.unban(id, `${i.user.tag}: ${reasonOf()}`);
+        } catch (err) {
+          console.error('[unban]', err.message);
+          return reply('I could not unban that user. Check my permissions.');
+        }
+        state.tempbans = state.tempbans.filter((t) => t.userId !== id);
+        const c = makeCase({ type: 'unban', userId: id, modId: i.user.id, reason: reasonOf() });
+        await logCase(c);
+        return reply(`<@${id}> was unbanned. Case \`${c.id}\`.`);
+      }
+
+      case 'timeout': {
+        const user = i.options.getUser('member', true);
+        const ms = parseSpan(i.options.getString('duration', true));
+        if (!ms) return reply('Invalid duration. Use something like `10m`, `2h` or `1d`.');
+        if (ms > 28 * 86_400_000) return reply('Discord only allows timeouts of up to 28 days.');
+        const r = await needMember(user, 'timeout');
+        if (r.err) return reply(r.err);
+        const c = makeCase({
+          type: 'timeout',
+          userId: user.id,
+          modId: i.user.id,
+          reason: reasonOf(),
+          durationMs: ms,
+          expiresAt: Date.now() + ms,
+        });
+        try {
+          await r.m.timeout(ms, `${i.user.tag}: ${c.reason}`);
+        } catch (err) {
+          console.error('[timeout]', err.message);
+          dropCase(c);
+          return reply('I could not time that member out. Check my permissions and role position.');
+        }
+        const dm = await dmCase(c, guild);
+        await logCase(c);
+        return reply(`<@${user.id}> was timed out for ${fmtSpan(ms)}. Case \`${c.id}\`.${dmNote(dm)}`);
+      }
+
+      case 'untimeout': {
+        const user = i.options.getUser('member', true);
+        const r = await needMember(user, 'timeout');
+        if (r.err) return reply(r.err);
+        if (!r.m.isCommunicationDisabled()) return reply('That member is not timed out.');
+        try {
+          await r.m.timeout(null, `Timeout removed by ${i.user.tag}`);
+        } catch (err) {
+          console.error('[untimeout]', err.message);
+          return reply('I could not remove that timeout.');
+        }
+        const c = makeCase({ type: 'untimeout', userId: user.id, modId: i.user.id, reason: 'Timeout removed' });
+        const dm = await dmCase(c, guild);
+        await logCase(c);
+        return reply(`<@${user.id}> is no longer timed out. Case \`${c.id}\`.${dmNote(dm)}`);
+      }
+
+      case 'purge': {
+        const amount = i.options.getInteger('amount', true);
+        const user = i.options.getUser('member');
+        const ch = i.channel;
+        if (!ch || typeof ch.bulkDelete !== 'function') return reply('I cannot purge messages here.');
+        try {
+          let deleted;
+          if (user) {
+            const fetched = await ch.messages.fetch({ limit: 100 });
+            const pool = [...fetched.filter((m) => m.author.id === user.id).values()].slice(0, amount);
+            deleted = await ch.bulkDelete(pool, true);
+          } else {
+            deleted = await ch.bulkDelete(amount, true);
+          }
+          await logLine(
+            'Messages Purged',
+            `> <@${i.user.id}> deleted **${deleted.size}** message${deleted.size === 1 ? '' : 's'} in <#${ch.id}>${user ? ` from <@${user.id}>` : ''}.`,
+          );
+          return reply(`Deleted ${deleted.size} message${deleted.size === 1 ? '' : 's'}. (Discord cannot bulk delete messages older than 14 days.)`);
+        } catch (err) {
+          console.error('[purge]', err.message);
+          return reply('I could not delete messages. Check that I have Manage Messages here.');
+        }
+      }
+
+      case 'slowmode': {
+        const seconds = i.options.getInteger('seconds', true);
+        const ch = channelOpt();
+        try {
+          await ch.setRateLimitPerUser(seconds, `Set by ${i.user.tag}`);
+        } catch (err) {
+          console.error('[slowmode]', err.message);
+          return reply('I could not change the slowmode. Check that I have Manage Channels.');
+        }
+        await logLine('Slowmode Changed', `> <@${i.user.id}> set slowmode in <#${ch.id}> to **${seconds ? `${seconds}s` : 'off'}**.`);
+        return reply(`Slowmode in <#${ch.id}> is now ${seconds ? `${seconds} seconds` : 'off'}.`);
+      }
+
+      case 'lock':
+      case 'unlock': {
+        const lock = i.commandName === 'lock';
+        const ch = channelOpt();
+        try {
+          await ch.permissionOverwrites.edit(
+            guild.roles.everyone,
+            { SendMessages: lock ? false : null },
+            { reason: `${lock ? 'Locked' : 'Unlocked'} by ${i.user.tag}: ${reasonOf()}` },
+          );
+        } catch (err) {
+          console.error('[lock]', err.message);
+          return reply('I could not change that channel. Check that I have Manage Channels / Manage Roles there.');
+        }
+        await logLine(
+          `Channel ${lock ? 'Locked' : 'Unlocked'}`,
+          `> <@${i.user.id}> ${lock ? 'locked' : 'unlocked'} <#${ch.id}>.\n> **Reason:** ${reasonOf()}`,
+          lock ? 0xc0392b : 0x2ecc71,
+        );
+        return reply(`<#${ch.id}> has been ${lock ? 'locked' : 'unlocked'}.`);
+      }
+
+      case 'nick': {
+        const user = i.options.getUser('member', true);
+        const r = await needMember(user, 'manage');
+        if (r.err) return reply(r.err);
+        const nick = i.options.getString('nickname');
+        try {
+          await r.m.setNickname(nick || null, `Changed by ${i.user.tag}`);
+        } catch (err) {
+          console.error('[nick]', err.message);
+          return reply('I could not change that nickname.');
+        }
+        return reply(nick ? `Nickname for <@${user.id}> set to \`${clean(nick, 32)}\`.` : `Nickname for <@${user.id}> reset.`);
+      }
+
+      case 'role': {
+        const add = i.options.getSubcommand() === 'add';
+        const user = i.options.getUser('member', true);
+        const role = i.options.getRole('role', true);
+        const r = await needMember(user, 'manage');
+        if (r.err) return reply(r.err);
+        if (role.id === guild.id || role.managed) return reply('That role cannot be assigned manually.');
+        if (i.user.id !== guild.ownerId && role.position >= i.member.roles.highest.position) {
+          return reply('That role is equal to or higher than your highest role.');
+        }
+        if (!role.editable) return reply('I cannot manage that role. Move my role above it.');
+        try {
+          if (add) await r.m.roles.add(role.id, `Added by ${i.user.tag}`);
+          else await r.m.roles.remove(role.id, `Removed by ${i.user.tag}`);
+        } catch (err) {
+          console.error('[role]', err.message);
+          return reply('I could not change that role.');
+        }
+        await logLine(
+          add ? 'Role Added' : 'Role Removed',
+          `> <@${i.user.id}> ${add ? 'gave' : 'removed'} <@&${role.id}> ${add ? 'to' : 'from'} <@${user.id}>.`,
+        );
+        return reply(`${add ? 'Added' : 'Removed'} <@&${role.id}> ${add ? 'to' : 'from'} <@${user.id}>.`);
+      }
+
+      case 'modlogs': {
+        const user = i.options.getUser('member', true);
+        const list = state.modcases.filter((c) => c.userId === user.id).sort((a, b) => b.createdAt - a.createdAt);
+        return i.editReply({ components: [buildHistory(user, list)], flags: V2, allowedMentions: { parse: [] } });
+      }
+
+      case 'delcase': {
+        const id = i.options.getString('case', true).trim().replace('#', '').toUpperCase();
+        const c = state.modcases.find((x) => x.id === id);
+        if (!c) return reply(`No moderation case found with ID \`${id}\`.`);
+        if (c.voided) return reply(`Case \`${id}\` is already voided.`);
+        c.voided = true;
+        c.voidedBy = i.user.id;
+        save();
+        await logLine('Case Voided', `> <@${i.user.id}> voided case \`${id}\` (${MOD_STYLE[c.type].label}) for <@${c.userId}>.`);
+        return reply(`Case \`${id}\` was voided.`);
+      }
+
+      case 'note': {
+        const user = i.options.getUser('member', true);
+        const c = makeCase({ type: 'note', userId: user.id, modId: i.user.id, reason: i.options.getString('note', true) });
+        return reply(`Note added to <@${user.id}>'s record. Case \`${c.id}\`.`);
+      }
+
+      case 'quarantine': {
+        const user = i.options.getUser('member', true);
+        const m = await guild.members.fetch(user.id).catch(() => null);
+        if (!m) return reply('That user is not in the server.');
+        return reply(quarantineText(user.id, await quarantineMember(guild, i.member, m, reasonOf())));
+      }
+
+      case 'unquarantine': {
+        const user = i.options.getUser('member', true);
+        return reply(unquarantineText(user.id, await unquarantineMember(guild, i.member, user.id, reasonOf())));
+      }
+    }
+  }
+
+  client.on('interactionCreate', async (i) => {
+    if (!i.isChatInputCommand() || !MOD_COMMANDS.has(i.commandName)) return;
+    try {
+      await handleMod(i);
+    } catch (err) {
+      console.error('[moderation]', err);
+      const payload = { content: 'Something went wrong. Check the bot console.', flags: EPHEMERAL };
+      if (i.deferred || i.replied) i.followUp(payload).catch(() => {});
+      else i.reply(payload).catch(() => {});
+    }
+  });
+
+  /* ---------------- prefix commands: !systemq / !systemunq ---------------- */
+
+  client.on('messageCreate', async (m) => {
+    try {
+      if (m.author.bot || !m.guild || m.guild.id !== cfg.guildId) return;
+      if (!m.content.startsWith(mcfg.prefix)) return;
+
+      const [cmdRaw, ...args] = m.content.slice(mcfg.prefix.length).trim().split(/\s+/);
+      const cmd = (cmdRaw || '').toLowerCase();
+      if (cmd !== 'systemq' && cmd !== 'systemunq') return;
+
+      const say = (content) =>
+        m.reply({ content, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+
+      if (!m.member || !canModerate(m.member)) return say('You do not have permission to use this command.');
+
+      const first = args[0] || '';
+      const id = first.match(/^<@!?(\d{17,20})>$/)?.[1] ?? (/^\d{17,20}$/.test(first) ? first : null);
+      if (!id) return say(`Usage: \`${mcfg.prefix}${cmd} @user [reason]\``);
+
+      const reason = oneLine(args.slice(1).join(' ') || 'No reason provided', 500);
+
+      if (cmd === 'systemq') {
+        const target = await m.guild.members.fetch(id).catch(() => null);
+        if (!target) return say('I could not find that member in the server.');
+        return say(quarantineText(id, await quarantineMember(m.guild, m.member, target, reason)));
+      }
+      return say(unquarantineText(id, await unquarantineMember(m.guild, m.member, id, reason)));
+    } catch (err) {
+      console.error('[prefix]', err);
+    }
+  });
+
+  // someone who was quarantined and rejoins gets the quarantine role straight back
+  client.on('guildMemberAdd', async (member) => {
+    try {
+      if (member.guild.id !== cfg.guildId || !state.quarantine[member.id] || !mcfg.quarantineRoleId) return;
+      await member.roles.add(mcfg.quarantineRoleId, 'Still quarantined');
+    } catch (err) {
+      console.error('[quarantine rejoin]', err.message);
+    }
+  });
+
+  /* ---------------- temp ban expiry ---------------- */
+
+  client.once('clientReady', () => {
+    const tick = async () => {
+      try {
+        const now = Date.now();
+        const due = state.tempbans.filter((t) => t.until <= now);
+        if (!due.length) return;
+        const guild = await client.guilds.fetch(cfg.guildId).catch(() => null);
+        if (!guild) return;
+        for (const t of due) {
+          try {
+            await guild.members.unban(t.userId, 'Temporary ban expired');
+          } catch (err) {
+            if (err.code !== 10026) {
+              console.error('[tempban]', err.message); // 10026 = already unbanned
+              continue;
+            }
+          }
+          state.tempbans = state.tempbans.filter((x) => x !== t);
+          save();
+          const c = makeCase({ type: 'unban', userId: t.userId, modId: 'system', reason: 'Temporary ban expired' });
+          await logCase(c);
+        }
+      } catch (err) {
+        console.error('[tempban watcher]', err.message);
+      }
+    };
+    tick();
+    setInterval(tick, 60_000);
+  });
+}
+
+/* ================================================================== */
+/* SERVER EVENT LOG                                                  */
+/* ================================================================== */
+
+/**
+ * SERVER EVENT LOG
+ *
+ * .env:  EVENT_LOG_CHANNEL_ID=channelid      (leave blank to turn event logging off)
+ *
+ * Logs: members joining / leaving / kicked / banned / unbanned / timed out, nickname and role changes,
+ * deleted / edited / purged messages, channel + role create / delete / edit, voice join / leave / move
+ * and server name changes. "By" and "Reason" come from the audit log, so give the bot View Audit Log.
+ */
+function setupEventLog(ctx) {
+  const { client, cfg, text, divider, footerLine, clean, unix, V2 } = ctx;
+
+  const channelId = String(process.env.EVENT_LOG_CHANNEL_ID ?? '').trim();
+  if (!channelId) {
+    console.log('[eventlog] EVENT_LOG_CHANNEL_ID is blank, server event logging is off');
+    return;
+  }
+  console.log(`[eventlog] logging server events to channel ${channelId}`);
+
+  // message ids the bot deleted on purpose, so they are not logged twice
+  ctx.silentDeletes = new Set();
+
+  const COLORS = {
+    join: 0x2ecc71,
+    leave: 0xe67e22,
+    ban: 0xc0392b,
+    unban: 0x2ecc71,
+    update: cfg.color,
+    delete: 0xc0392b,
+    edit: 0xf1c40f,
+    voice: 0x5865f2,
+    channel: 0x3498db,
+    role: 0x9b59b6,
+  };
+
+  /* ---------------- helpers ---------------- */
+
+  const clip = (s, n = 900) => {
+    const str = String(s ?? '');
+    return str.length > n ? `${str.slice(0, n - 1)}…` : str;
+  };
+  const quote = (s, n = 900) =>
+    clip(s, n)
+      .split('\n')
+      .map((l) => `> ${l}`)
+      .join('\n');
+  const who = (id) => `<@${id}> · \`${id}\``;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const hex = (n) => `#${Number(n).toString(16).padStart(6, '0')}`;
+
+  let channel = null;
+  async function send(title, lines, color = cfg.color) {
+    try {
+      channel ||= await client.channels.fetch(channelId);
+      const body = lines.filter(Boolean).join('\n');
+      const c = new ContainerBuilder()
+        .setAccentColor(color)
+        .addTextDisplayComponents(text(`### ${title}\n${clip(body, 3400)}`))
+        .addSeparatorComponents(divider())
+        .addTextDisplayComponents(footerLine(Date.now()));
+      await channel.send({ components: [c], flags: V2, allowedMentions: { parse: [] } });
+    } catch (err) {
+      channel = null;
+      console.error('[eventlog]', err.message);
+    }
+  }
+
+  // other sections can post to the same channel
+  ctx.logEvent = (title, lines, color) => send(title, lines, color);
+
+  // who did it, from the audit log (needs View Audit Log; silently skipped if the bot cannot see it)
+  async function audit(guild, type, targetId) {
+    try {
+      const logs = await guild.fetchAuditLogs({ type, limit: 8 });
+      return (
+        logs.entries.find((e) => (!targetId || e.targetId === targetId) && Date.now() - e.createdTimestamp < 15_000) ||
+        null
+      );
+    } catch {
+      return null;
+    }
+  }
+  const exec = (e) => (e?.executor ? `> **By:** <@${e.executor.id}>` : null);
+  const why = (r) => (r ? `> **Reason:** ${clip(r, 300)}` : null);
+
+  const mine = (guildId) => guildId === cfg.guildId;
+
+  const on = (event, fn) =>
+    client.on(event, async (...args) => {
+      try {
+        await fn(...args);
+      } catch (err) {
+        console.error(`[eventlog:${event}]`, err.message);
+      }
+    });
+
+  /* ---------------- members ---------------- */
+
+  on('guildMemberAdd', async (m) => {
+    if (!mine(m.guild.id)) return;
+    await send(
+      m.user.bot ? 'Bot Added' : 'Member Joined',
+      [
+        `> **Member:** ${who(m.id)}`,
+        `> **Account Created:** <t:${unix(m.user.createdTimestamp)}:R>`,
+        `> **Member Count:** \`${m.guild.memberCount}\``,
+      ],
+      COLORS.join,
+    );
+  });
+
+  on('guildMemberRemove', async (m) => {
+    if (!mine(m.guild.id)) return;
+    await sleep(1200);
+    if (await audit(m.guild, AuditLogEvent.MemberBanAdd, m.id)) return; // the ban log covers this
+    const kick = await audit(m.guild, AuditLogEvent.MemberKick, m.id);
+    const roles = m.roles?.cache
+      ? [...m.roles.cache.filter((r) => r.id !== m.guild.id).values()]
+          .slice(0, 15)
+          .map((r) => `<@&${r.id}>`)
+          .join(' ')
+      : '';
+    await send(
+      kick ? 'Member Kicked' : 'Member Left',
+      [
+        `> **Member:** ${who(m.id)}`,
+        m.joinedTimestamp ? `> **Joined:** <t:${unix(m.joinedTimestamp)}:R>` : null,
+        roles ? `> **Roles:** ${roles}` : null,
+        exec(kick),
+        why(kick?.reason),
+      ],
+      COLORS.leave,
+    );
+  });
+
+  on('guildBanAdd', async (ban) => {
+    if (!mine(ban.guild.id)) return;
+    try {
+      if (ban.partial) ban = await ban.fetch();
+    } catch {
+      /* keep the partial ban */
+    }
+    await sleep(1200);
+    const e = await audit(ban.guild, AuditLogEvent.MemberBanAdd, ban.user.id);
+    await send(
+      'Member Banned',
+      [`> **Member:** ${who(ban.user.id)}`, exec(e), why(ban.reason ?? e?.reason)],
+      COLORS.ban,
+    );
+  });
+
+  on('guildBanRemove', async (ban) => {
+    if (!mine(ban.guild.id)) return;
+    await sleep(1200);
+    const e = await audit(ban.guild, AuditLogEvent.MemberBanRemove, ban.user.id);
+    await send('Member Unbanned', [`> **Member:** ${who(ban.user.id)}`, exec(e), why(e?.reason)], COLORS.unban);
+  });
+
+  on('guildMemberUpdate', async (o, n) => {
+    if (!mine(n.guild.id) || !o || o.partial) return;
+
+    if (o.nickname !== n.nickname) {
+      await send(
+        'Nickname Changed',
+        [
+          `> **Member:** ${who(n.id)}`,
+          `> **Before:** \`${clean(o.nickname ?? 'None', 40)}\``,
+          `> **After:** \`${clean(n.nickname ?? 'None', 40)}\``,
+        ],
+        COLORS.update,
+      );
+    }
+
+    const before = new Set(o.roles.cache.keys());
+    const after = new Set(n.roles.cache.keys());
+    const added = [...after].filter((id) => !before.has(id));
+    const removed = [...before].filter((id) => !after.has(id));
+    if (added.length || removed.length) {
+      await sleep(1200);
+      const e = await audit(n.guild, AuditLogEvent.MemberRoleUpdate, n.id);
+      await send(
+        'Member Roles Updated',
+        [
+          `> **Member:** ${who(n.id)}`,
+          added.length ? `> **Added:** ${added.map((id) => `<@&${id}>`).join(' ')}` : null,
+          removed.length ? `> **Removed:** ${removed.map((id) => `<@&${id}>`).join(' ')}` : null,
+          exec(e),
+        ],
+        COLORS.update,
+      );
+    }
+
+    const was = o.communicationDisabledUntilTimestamp;
+    const now = n.communicationDisabledUntilTimestamp;
+    if (was !== now) {
+      if (now && now > Date.now()) {
+        await sleep(1200);
+        const e = await audit(n.guild, AuditLogEvent.MemberUpdate, n.id);
+        await send(
+          'Member Timed Out',
+          [
+            `> **Member:** ${who(n.id)}`,
+            `> **Until:** <t:${unix(now)}:f> (<t:${unix(now)}:R>)`,
+            exec(e),
+            why(e?.reason),
+          ],
+          COLORS.leave,
+        );
+      } else if (was && was > Date.now()) {
+        await send('Timeout Removed', [`> **Member:** ${who(n.id)}`], COLORS.unban);
+      }
+    }
+  });
+
+  /* ---------------- messages ---------------- */
+
+  on('messageDelete', async (m) => {
+    if (!mine(m.guildId) || m.channelId === channelId) return;
+    if (ctx.silentDeletes.delete(m.id)) return;
+    if (m.author?.bot) return;
+    const files = m.attachments?.size ? [...m.attachments.values()].map((a) => `\`${clean(a.name, 40)}\``).join(', ') : '';
+    await send(
+      'Message Deleted',
+      [
+        m.author ? `> **Author:** ${who(m.author.id)}` : '> **Author:** unknown (message was not cached)',
+        `> **Channel:** <#${m.channelId}>`,
+        m.content ? `> **Content:**\n${quote(m.content)}` : null,
+        files ? `> **Attachments:** ${files}` : null,
+      ],
+      COLORS.delete,
+    );
+  });
+
+  on('messageUpdate', async (o, n) => {
+    if (n.partial) n = await n.fetch();
+    if (!mine(n.guildId) || n.channelId === channelId || n.author?.bot) return;
+    if (o.content == null || o.content === n.content) return; // embeds loading, or the old text is unknown
+    await send(
+      'Message Edited',
+      [
+        `> **Author:** ${who(n.author.id)}`,
+        `> **Channel:** <#${n.channelId}> · [Jump to message](${n.url})`,
+        `> **Before:**\n${quote(o.content, 700)}`,
+        `> **After:**\n${quote(n.content, 700)}`,
+      ],
+      COLORS.edit,
+    );
+  });
+
+  on('messageDeleteBulk', async (msgs, ch) => {
+    if (!mine(ch.guildId) || ch.id === channelId) return;
+    await send('Messages Purged', [`> **Channel:** <#${ch.id}>`, `> **Amount:** \`${msgs.size}\``], COLORS.delete);
+  });
+
+  /* ---------------- channels ---------------- */
+
+  on('channelCreate', async (ch) => {
+    if (!ch.guild || !mine(ch.guild.id)) return;
+    await sleep(1200);
+    const e = await audit(ch.guild, AuditLogEvent.ChannelCreate, ch.id);
+    await send(
+      'Channel Created',
+      [
+        `> **Channel:** <#${ch.id}> (\`${clean(ch.name, 60)}\`)`,
+        `> **Type:** ${ChannelType[ch.type] ?? ch.type}`,
+        exec(e),
+      ],
+      COLORS.channel,
+    );
+  });
+
+  on('channelDelete', async (ch) => {
+    if (!ch.guild || !mine(ch.guild.id)) return;
+    await sleep(1200);
+    const e = await audit(ch.guild, AuditLogEvent.ChannelDelete, ch.id);
+    await send(
+      'Channel Deleted',
+      [
+        `> **Channel:** \`#${clean(ch.name, 60)}\` · \`${ch.id}\``,
+        `> **Type:** ${ChannelType[ch.type] ?? ch.type}`,
+        exec(e),
+      ],
+      COLORS.delete,
+    );
+  });
+
+  on('channelUpdate', async (o, n) => {
+    if (!n.guild || !mine(n.guild.id)) return;
+    const changes = [];
+    if (o.name !== n.name) changes.push(`> **Name:** \`${clean(o.name, 60)}\` → \`${clean(n.name, 60)}\``);
+    if (o.topic !== n.topic) changes.push('> **Topic** was changed');
+    if (!changes.length) return;
+    await sleep(1200);
+    const e = await audit(n.guild, AuditLogEvent.ChannelUpdate, n.id);
+    await send('Channel Updated', [`> **Channel:** <#${n.id}>`, ...changes, exec(e)], COLORS.channel);
+  });
+
+  /* ---------------- roles ---------------- */
+
+  on('roleCreate', async (r) => {
+    if (!mine(r.guild.id)) return;
+    await sleep(1200);
+    const e = await audit(r.guild, AuditLogEvent.RoleCreate, r.id);
+    await send('Role Created', [`> **Role:** <@&${r.id}> (\`${clean(r.name, 60)}\`)`, exec(e)], COLORS.role);
+  });
+
+  on('roleDelete', async (r) => {
+    if (!mine(r.guild.id)) return;
+    await sleep(1200);
+    const e = await audit(r.guild, AuditLogEvent.RoleDelete, r.id);
+    await send('Role Deleted', [`> **Role:** \`${clean(r.name, 60)}\` · \`${r.id}\``, exec(e)], COLORS.delete);
+  });
+
+  on('roleUpdate', async (o, n) => {
+    if (!mine(n.guild.id)) return;
+    const changes = [];
+    if (o.name !== n.name) changes.push(`> **Name:** \`${clean(o.name, 60)}\` → \`${clean(n.name, 60)}\``);
+    if (o.color !== n.color) changes.push(`> **Colour:** \`${hex(o.color)}\` → \`${hex(n.color)}\``);
+    if (o.permissions.bitfield !== n.permissions.bitfield) {
+      const gained = o.permissions.missing(n.permissions); // permissions the new role has that the old one did not
+      const lost = n.permissions.missing(o.permissions);
+      if (gained.length) changes.push(`> **Permissions added:** ${clip(gained.join(', '), 400)}`);
+      if (lost.length) changes.push(`> **Permissions removed:** ${clip(lost.join(', '), 400)}`);
+    }
+    if (!changes.length) return;
+    await sleep(1200);
+    const e = await audit(n.guild, AuditLogEvent.RoleUpdate, n.id);
+    await send('Role Updated', [`> **Role:** <@&${n.id}>`, ...changes, exec(e)], COLORS.role);
+  });
+
+  /* ---------------- voice + server ---------------- */
+
+  on('voiceStateUpdate', async (o, n) => {
+    if (!mine(n.guild.id) || o.channelId === n.channelId) return;
+    const id = n.id || o.id;
+    if (!o.channelId) {
+      await send('Voice Join', [`> **Member:** ${who(id)}`, `> **Channel:** <#${n.channelId}>`], COLORS.voice);
+    } else if (!n.channelId) {
+      await send('Voice Leave', [`> **Member:** ${who(id)}`, `> **Channel:** <#${o.channelId}>`], COLORS.voice);
+    } else {
+      await send(
+        'Voice Move',
+        [`> **Member:** ${who(id)}`, `> **From:** <#${o.channelId}>`, `> **To:** <#${n.channelId}>`],
+        COLORS.voice,
+      );
+    }
+  });
+
+  on('guildUpdate', async (o, n) => {
+    if (!mine(n.id) || o.name === n.name) return;
+    await sleep(1200);
+    const e = await audit(n, AuditLogEvent.GuildUpdate);
+    await send(
+      'Server Updated',
+      [`> **Name:** \`${clean(o.name, 60)}\` → \`${clean(n.name, 60)}\``, exec(e)],
+      COLORS.update,
+    );
+  });
+}
+
+/* ================================================================== */
+/* INFO EMBEDS (!sendcoc ...)                                         */
+/* ================================================================== */
+
+/**
+ * INFO EMBEDS
+ *
+ *   !sendcoc            -> posts the Chain of Command in this channel
+ *   !sendcoc #channel   -> posts it in another channel
+ *
+ * Management (MGMT_ROLE_IDS) or Administrator only. The command message is deleted afterwards.
+ * To add another embed, add an entry to EMBEDS below (key = command name without the prefix).
+ */
+function setupEmbeds(ctx) {
+  const { client, cfg, isMgmt, text, divider, V2 } = ctx;
+
+  const prefix = String(process.env.COMMAND_PREFIX ?? '!').trim() || '!';
+  const gallery = (url) => new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(url));
+
+  // banner on top, the text, footer strip at the bottom (same layout as the session panel)
+  function card(blocks, { color = cfg.color, banner = cfg.bannerUrl, footer = cfg.footerUrl } = {}) {
+    const c = new ContainerBuilder().setAccentColor(color);
+    if (banner) c.addMediaGalleryComponents(gallery(banner)).addSeparatorComponents(divider());
+    for (const b of Array.isArray(blocks) ? blocks : [blocks]) c.addTextDisplayComponents(text(b));
+    if (footer) c.addSeparatorComponents(divider()).addMediaGalleryComponents(gallery(footer));
+    return [c];
+  }
+
+  const LINE = '▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬';
+
+  const CHAIN_OF_COMMAND = [
+    '# CHAIN OF COMMAND',
+    '*The official command structure of the Los Angeles State Roleplay, listed from highest rank to lowest.*',
+    '',
+    LINE,
+    '',
+    '<@&1555123918401175582>',
+    '> <@&1554932074396262521> — <@1341803243835232337> and <@1500208368768254094>',
+    '> <@&1554932143363195100> — <@1569827943956348962> and <@1360880570640371784>',
+    '> <@&1554932440735420457> — <@1436049778952765532>',
+    '',
+    LINE,
+    '',
+    '<@&1554936752836448316>',
+    '> <@&1554932453657944174> — *N/A*',
+    '> <@&1554932453800419378> — *N/A*',
+    '> <@&1554932454966436022> — <@1526041131232661626>',
+    '',
+    LINE,
+    '',
+    '<@&1554936752152641667>',
+    '> <@&1554932455402901614>',
+    '> <@&1554932456677838938>',
+    '> <@&1554932457143406785>',
+    '> <@&1554932457219039333>',
+    '',
+    LINE,
+    '',
+    '<@&1554936748717637782>',
+    '> <@&1554932458284388392>',
+    '> <@&1554932458791768074>',
+    '> <@&1554932459366518834>',
+    '> <@&1554932459840348190>',
+    '> <@&1554932800539336796>',
+    '',
+    LINE,
+    '',
+    '<@&1554936748834951419>',
+    '> <@&1554935966479683655>',
+    '> <@&1554935974666964993>',
+    '> <@&1554935975249969152>',
+    '> <@&1554935975698899026>',
+    '',
+    LINE,
+    '',
+    '<@&1554936750026268682>',
+    '> <@&1554935976919310488>',
+    '> <@&1554935977288540281>',
+    '> <@&1554935977774940160>',
+    '> <@&1554936656874836118>',
+    '> <@&1554936747278729367>',
+    '',
+    LINE,
+    '',
+    '<@&1554943735442444299>',
+  ].join('\n');
+
+  // command name (without prefix) -> function returning the message components
+  const EMBEDS = {
+    sendcoc: () => card(CHAIN_OF_COMMAND),
+  };
+
+  client.on('messageCreate', async (m) => {
+    try {
+      if (m.author.bot || !m.guild || m.guild.id !== cfg.guildId) return;
+      if (!m.content.startsWith(prefix)) return;
+
+      const cmd = (m.content.slice(prefix.length).trim().split(/\s+/)[0] || '').toLowerCase();
+      const build = EMBEDS[cmd];
+      if (!build) return;
+
+      const say = (content) =>
+        m.reply({ content, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+
+      if (!m.member || !isMgmt(m.member)) return say('This command is restricted to management.');
+
+      const target = m.mentions.channels.first() || m.channel;
+      if (!target?.isTextBased()) return say('I cannot send messages in that channel.');
+
+      try {
+        // parse: [] -> mentions show as names but nobody gets pinged
+        await target.send({ components: build(), flags: V2, allowedMentions: { parse: [] } });
+      } catch (err) {
+        console.error(`[embeds:${cmd}]`, err.message);
+        return say('I could not post that. Check my permissions in the channel (and that the image links still work).');
+      }
+
+      // remove the command message, without the event log logging it
+      ctx.silentDeletes?.add(m.id);
+      await m.delete().catch(() => ctx.silentDeletes?.delete(m.id));
+
+      if (target.id !== m.channel.id) {
+        await m.channel
+          .send({ content: `Posted in ${target}.`, allowedMentions: { parse: [] } })
+          .then((r) => setTimeout(() => r.delete().catch(() => {}), 5000))
+          .catch(() => {});
+      }
+    } catch (err) {
+      console.error('[embeds]', err);
+    }
+  });
+
+  console.log(`[embeds] loaded: ${Object.keys(EMBEDS).map((k) => prefix + k).join(', ')}`);
+}
+
+/* ================================================================== */
+/* START                                                            */
+/* ================================================================== */
+
+// Moderation + quarantine (!systemq, /warn, /kick, /ban ...) - see the MODERATION section below
+setupModeration({
+  client,
+  state,
+  save,
+  cfg,
+  commands,
+  shell,
+  text,
+  divider,
+  fieldBlock,
+  footerLine,
+  avatarSection,
+  oneLine,
+  unix,
+  fmtDur,
+  clean,
+  isMgmt,
+  V2,
+  EPHEMERAL,
+});
+
+// Server event logging - see the EVENT LOG section below
+const extraCtx = {
+  client,
+  state,
+  save,
+  cfg,
+  shell,
+  text,
+  divider,
+  fieldBlock,
+  footerLine,
+  oneLine,
+  unix,
+  clean,
+  isMgmt,
+  V2,
+  EPHEMERAL,
+};
+try {
+  setupEventLog(extraCtx);
+} catch (err) {
+  console.error(`[eventlog] could not start: ${err.message}`);
+}
+
+// Info embeds (!sendcoc ...) - see the INFO EMBEDS section above
+setupEmbeds(extraCtx);
+
+client.login(cfg.token).catch((err) => {
+  console.error(`\nLogin failed: ${err.message}`);
+  if (/disallowed intents/i.test(err.message)) {
+    console.error('Fix: Developer Portal -> Bot -> turn ON both "Server Members Intent" and "Message Content Intent", then restart.');
+  } else if (/token/i.test(err.message)) {
+    console.error('Fix: check DISCORD_TOKEN in .env (reset the token in the Developer Portal and paste the new one).');
+  }
+  process.exit(1);
+});
