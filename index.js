@@ -3670,6 +3670,163 @@ function setupEmbeds(ctx) {
 }
 
 /* ================================================================== */
+/* WELCOME + VERIFICATION PANEL                                       */
+/* ================================================================== */
+
+/**
+ * WELCOME + VERIFICATION PANEL
+ *
+ * .env:
+ *   WELCOME_CHANNEL_ID=channelid           where the welcome message is posted (blank = no message)
+ *   JOIN_ROLE_IDS=id,id                    roles given automatically when someone joins
+ *   VERIFIED_ROLE_IDS=id,id                roles given when someone presses Verify (all other roles are removed)
+ *   VERIFY_BANNER_URL= / VERIFY_FOOTER_URL= optional, fall back to BANNER_URL / FOOTER_URL
+ *
+ *   !sendverify            -> posts the verification panel in this channel (management only)
+ *   !sendverify #channel   -> posts it in another channel
+ */
+function setupWelcome(ctx) {
+  const ids = (v) => [...new Set(String(v ?? '').match(/\d{17,20}/g) || [])];
+  const wcfg = {
+    prefix: String(process.env.COMMAND_PREFIX ?? '!').trim() || '!',
+    welcomeChannelId: env('WELCOME_CHANNEL_ID'),
+    joinRoleIds: ids(process.env.JOIN_ROLE_IDS),
+    verifiedRoleIds: ids(process.env.VERIFIED_ROLE_IDS),
+    bannerUrl: env('VERIFY_BANNER_URL') || cfg.bannerUrl,
+    footerUrl: env('VERIFY_FOOTER_URL') || cfg.footerUrl,
+  };
+  const VERIFY_BUTTON_ID = 'lasrp_gate_verify';
+  const ordinal = (n) => {
+    const s = ['th', 'st', 'nd', 'rd'];
+    const v = n % 100;
+    return `${n}${s[(v - 20) % 10] || s[v] || s[0]}`;
+  };
+
+  /* ---------------- welcome message + join roles ---------------- */
+
+  client.on('guildMemberAdd', async (m) => {
+    try {
+      if (m.guild.id !== cfg.guildId || m.user.bot) return;
+
+      // roles on join (skipped for quarantined members who rejoin)
+      if (wcfg.joinRoleIds.length && !state.quarantine?.[m.id]) {
+        await m.roles.add(wcfg.joinRoleIds, 'Join roles').catch((err) => console.error('[join roles]', err.message));
+      }
+
+      // plain welcome message (no embed)
+      if (wcfg.welcomeChannelId) {
+        const ch = await client.channels.fetch(wcfg.welcomeChannelId).catch(() => null);
+        if (ch?.isTextBased()) {
+          await ch.send({
+            content: `🌴 Welcome to **${cfg.serverName}**, <@${m.id}>! You are our **${ordinal(m.guild.memberCount)}** member.`,
+            allowedMentions: { users: [m.id] },
+          });
+        }
+      }
+    } catch (err) {
+      console.error('[welcome]', err.message);
+    }
+  });
+
+  /* ---------------- verification panel ---------------- */
+
+  function buildVerifyPanel() {
+    const c = shell(cfg.color, wcfg.bannerUrl)
+      .addTextDisplayComponents(
+        text(
+          `## ${cfg.serverName} | Verification\n` +
+            `> Welcome to **${cfg.serverName}**! To gain access to the rest of the server, please verify yourself by pressing the button below.\n` +
+            '> By verifying, you confirm that you have read and agree to follow our server rules.',
+        ),
+      )
+      .addSeparatorComponents(divider())
+      .addActionRowComponents(
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(VERIFY_BUTTON_ID).setLabel('Verify').setStyle(ButtonStyle.Success),
+        ),
+      );
+    if (wcfg.footerUrl) c.addSeparatorComponents(divider()).addMediaGalleryComponents(gallery(wcfg.footerUrl));
+    return [c];
+  }
+
+  // !sendverify [#channel]
+  client.on('messageCreate', async (m) => {
+    try {
+      if (m.author.bot || !m.guild || m.guild.id !== cfg.guildId) return;
+      if (!m.content.startsWith(wcfg.prefix)) return;
+      const cmd = (m.content.slice(wcfg.prefix.length).trim().split(/\s+/)[0] || '').toLowerCase();
+      if (cmd !== 'sendverify') return;
+
+      const say = (content) => m.reply({ content, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+      if (!m.member || !isMgmt(m.member)) return say('This command is restricted to management.');
+      if (!wcfg.verifiedRoleIds.length) return say('Set VERIFIED_ROLE_IDS in the .env first.');
+
+      const target = m.mentions.channels.first() || m.channel;
+      if (!target?.isTextBased()) return say('I cannot send messages in that channel.');
+      try {
+        await target.send({ components: buildVerifyPanel(), flags: V2 });
+      } catch (err) {
+        console.error('[sendverify]', err.message);
+        return say('I could not post the panel. Check my permissions in the channel (and that the image links still work).');
+      }
+      ctx.silentDeletes?.add(m.id);
+      await m.delete().catch(() => ctx.silentDeletes?.delete(m.id));
+    } catch (err) {
+      console.error('[sendverify]', err);
+    }
+  });
+
+  // Verify button: removes every role the bot can remove, then gives VERIFIED_ROLE_IDS
+  client.on('interactionCreate', async (i) => {
+    if (!i.isButton() || i.customId !== VERIFY_BUTTON_ID) return;
+    const done = (title, body, color = cfg.color) =>
+      i.editReply({ components: [note(title, body, color)], flags: V2, allowedMentions: { parse: [] } });
+    try {
+      await i.deferReply({ flags: EPHEMERAL });
+      if (!wcfg.verifiedRoleIds.length) {
+        return done('Verification unavailable', 'Verification is not set up yet. Please contact a member of staff.', 0xed4245);
+      }
+      if (state.quarantine?.[i.user.id]) {
+        return done('Verification unavailable', 'You are currently quarantined. Please wait for a member of staff.', 0xed4245);
+      }
+
+      const guild = i.guild;
+      const member = await guild.members.fetch(i.user.id);
+      if (wcfg.verifiedRoleIds.every((id) => member.roles.cache.has(id))) {
+        return done('Already verified', 'You are already verified.', 0x2ecc71);
+      }
+
+      const myTop = guild.members.me.roles.highest.position;
+      const give = wcfg.verifiedRoleIds
+        .map((id) => guild.roles.cache.get(id))
+        .filter((r) => r && !r.managed && r.position < myTop);
+      if (!give.length) {
+        console.error('[verify panel] VERIFIED_ROLE_IDS are missing or above the bot role');
+        return done('Verification failed', 'I could not give you the verified role. Please contact a member of staff.', 0xed4245);
+      }
+
+      // roles the bot cannot remove (managed / above the bot) are kept
+      const keep = member.roles.cache
+        .filter((r) => r.id !== guild.id && (r.managed || r.position >= myTop))
+        .map((r) => r.id);
+      await member.roles.set([...new Set([...keep, ...give.map((r) => r.id)])], 'Verified via the verification panel');
+
+      console.log(`[verify panel] ${i.user.tag} (${i.user.id}) verified`);
+      return done('You are verified', `Welcome to **${cfg.serverName}**! You now have access to the server.`, 0x2ecc71);
+    } catch (err) {
+      console.error('[verify panel]', err);
+      if (i.deferred) {
+        done('Verification failed', 'Something went wrong. Please try again or contact a member of staff.', 0xed4245).catch(() => {});
+      }
+    }
+  });
+
+  console.log(
+    `[welcome] channel=${wcfg.welcomeChannelId || 'off'} joinRoles=${wcfg.joinRoleIds.length} verifiedRoles=${wcfg.verifiedRoleIds.length}`,
+  );
+}
+
+/* ================================================================== */
 /* START                                                            */
 /* ================================================================== */
 
@@ -3721,6 +3878,9 @@ try {
 
 // Info embeds (!sendcoc ...) - see the INFO EMBEDS section above
 setupEmbeds(extraCtx);
+
+// Welcome message, join roles and the verification panel (!sendverify) - see the WELCOME section above
+setupWelcome(extraCtx);
 
 client.login(cfg.token).catch((err) => {
   console.error(`\nLogin failed: ${err.message}`);
