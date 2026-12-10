@@ -3543,6 +3543,7 @@ function setupEventLog(ctx) {
  *
  *   !sendcoc            -> posts the Chain of Command in this channel
  *   !sendcoc #channel   -> posts it in another channel
+ *   !senddepembed       -> posts the Departments card (banner: DEPARTMENT_BANNER_URL in .env)
  *
  * Management (MGMT_ROLE_IDS) or Administrator only. The command message is deleted afterwards.
  * To add another embed, add an entry to EMBEDS below (key = command name without the prefix).
@@ -3621,9 +3622,25 @@ function setupEmbeds(ctx) {
     '<@&1554943735442444299>',
   ].join('\n');
 
+  const DEPARTMENTS = [
+    '# 🌴 Los Angeles State Roleplay __Departments__',
+    '',
+    '- [**Los Angeles County Sheriff Department**](https://discord.gg/WD3fCFWHzE)',
+    '- [**California Highway Patrol Department**](https://discord.gg/jyYmegp2M)',
+    '- [**Los Angeles Fire Department**](https://discord.gg/J4BZmEcxY)',
+    '- [**Los Angeles Police Department**](https://discord.gg/hu37p3Z99S)',
+    '- [**Los Angeles SWAT Department**](https://discord.gg/9bzQ8SHaf)',
+    '',
+    '> Here are all of the **LASRP Departments**! If you would like to open a new Department or manage one, please open a __Directive+__ ticket in <#1555195399520784436>.',
+  ].join('\n');
+
+  // own top banner (DEPARTMENT_BANNER_URL in .env), same footer as the other cards
+  const DEPARTMENT_BANNER = String(process.env.DEPARTMENT_BANNER_URL ?? '').trim() || cfg.bannerUrl;
+
   // command name (without prefix) -> function returning the message components
   const EMBEDS = {
     sendcoc: () => card(CHAIN_OF_COMMAND),
+    senddepembed: () => card(DEPARTMENTS, { banner: DEPARTMENT_BANNER }),
   };
 
   client.on('messageCreate', async (m) => {
