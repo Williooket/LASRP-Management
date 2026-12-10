@@ -115,7 +115,6 @@ module.exports = function setupEmbeds(ctx) {
     '- [**California Highway Patrol Department**](https://discord.gg/jyYmegp2M)',
     '- [**Los Angeles Fire Department**](https://discord.gg/J4BZmEcxY)',
     '- [**Los Angeles Police Department**](https://discord.gg/hu37p3Z99S)',
-    '- [**Los Angeles SWAT Department**](https://discord.gg/9bzQ8SHaf)',
     '- [**Los Angeles EMS Department**](https://discord.gg/Fz3Scc8b)',
     '',
     '> Here are all of the **LASRP Departments**! If you would like to open a new Department or manage one, please open a __Directive+__ ticket in <#1555195399520784436>.',
