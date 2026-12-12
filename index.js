@@ -5242,6 +5242,7 @@ function setupErlcAuto(ctx) {
  *   Every DM is logged to the event log channel (EVENT_LOG_CHANNEL_ID) and the console.
  */
 function setupDm(ctx) {
+  console.log('[dm] /dm command loaded');
   commands.push(
     new SlashCommandBuilder()
       .setName('dm')
