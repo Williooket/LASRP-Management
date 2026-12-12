@@ -123,7 +123,10 @@ console.log(`[config] ER:LC public application key: ${cfg.erlcAppKey ? 'set' : '
 
 // session: { channelId, messageId, status: 'online'|'low'|'full'|'offline', startedAt }
 // vote:    { channelId, messageId, needed, voters: [userId], open }
-const STATE_FILE = path.join(__dirname, 'data', 'state.json');
+// Saved on a Railway Volume when one is attached (survives redeploys), otherwise in ./data
+const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, 'data');
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+console.log(`[config] data is saved in ${STATE_FILE}${process.env.RAILWAY_VOLUME_MOUNT_PATH ? ' (Railway Volume)' : ' (NOT on a volume: wiped on redeploy)'}`);
 const state = {
   session: null,
   vote: null,
@@ -5001,6 +5004,20 @@ function setupGames(ctx) {
   const CARS = ['sedan', 'pickup truck', 'motorbike', 'SUV', 'van'];
   const suspectLabel = (x) => `${cap(x.shirt)} shirt, ${x.hat}, ${x.car}`;
 
+  /* ---- Paramedic: basic first aid ---- */
+  const PATIENTS = [
+    { call: 'A man collapsed in the street. He is not breathing and has no pulse.', fix: 'Start CPR' },
+    { call: 'A worker cut his arm on glass and is bleeding heavily.', fix: 'Apply pressure to the wound' },
+    { call: 'A woman at a restaurant is clutching her throat and cannot speak.', fix: 'Do abdominal thrusts' },
+    { call: 'A bee sting victim has a swollen face and is struggling to breathe.', fix: 'Use an EpiPen' },
+    { call: 'A cook burned his hand on a hot pan.', fix: 'Cool it under running water' },
+    { call: 'A skater fell and his leg is bent the wrong way.', fix: 'Splint the leg' },
+    { call: 'A diabetic driver is shaky, sweaty and confused.', fix: 'Give him sugar' },
+    { call: 'A crash victim is unconscious but breathing normally.', fix: 'Put him in the recovery position' },
+    { call: 'A hiker is shivering hard after falling into a cold lake.', fix: 'Warm him up with blankets' },
+    { call: 'A man was found with pinpoint pupils after a suspected opioid overdose.', fix: 'Give naloxone' },
+  ];
+
   /* ---- Mechanic ---- */
   const WIRES = ['Red', 'Blue', 'Green', 'Yellow', 'White', 'Black'];
 
@@ -5105,33 +5122,33 @@ function setupGames(ctx) {
     paramedic: {
       name: 'Paramedic',
       pay: payRange('PARAMEDIC', 300, 550),
-      about: 'Work out the correct medication dose for your patient before time runs out.',
-      timeMs: 15_000,
+      about: 'Two patients come in. Pick the right treatment for each one before time runs out.',
+      timeMs: 20_000,
       setup() {
-        const weight = 50 + 5 * Math.floor(Math.random() * 13); // 50-110 kg
-        const per = pick([0.5, 1, 1.5, 2]);
-        const right = weight * per;
-        const wrong = new Set();
-        for (const v of [right * 0.5, right * 1.5, right + weight * 0.5, right - weight * 0.5, right * 2, right + 10, right - 10]) {
-          if (v > 0 && v !== right) wrong.add(v);
-        }
-        const options = shuffle([right, ...shuffle([...wrong]).slice(0, 3)]);
-        return { weight, per, right, options };
+        return { cases: shuffle(PATIENTS).slice(0, 2), q: 0, options: [] };
       },
       screen(s, notice) {
         const d = s.data;
+        const pt = d.cases[d.q];
+        if (d.options.forCase !== d.q) {
+          const wrong = shuffle(PATIENTS.filter((p) => p.fix !== pt.fix).map((p) => p.fix)).slice(0, 3);
+          d.options = shuffle([pt.fix, ...wrong]);
+          d.options.forCase = d.q;
+        }
         return workCard(s, {
-          body:
-            `### Medical Call\n> Your patient weighs **${d.weight} kg** and needs **${d.per} mg per kg** of medication.\n> What is the correct dose?${
-              notice ? `\n-# ${notice}` : ''
-            }`,
-          rows: rowsOf(d.options.map((v, n) => wbtn(s, n, `${v} mg`)), 4),
+          body: `### Patient ${d.q + 1} of 2\n> ${pt.call}\n> What do you do first?${notice ? `\n-# ${notice}` : ''}`,
+          rows: rowsOf(d.options.map((fix, n) => wbtn(s, n, fix)), 2),
         });
       },
       answer(s, value) {
         const d = s.data;
-        if (d.options[Number(value)] === d.right) return { result: 'win', text: `Correct dose of **${d.right} mg**. The patient is stable.` };
-        return { result: 'lose', text: `Wrong dose. ${d.weight} kg × ${d.per} mg = **${d.right} mg**.` };
+        const pt = d.cases[d.q];
+        if (d.options[Number(value)] !== pt.fix) {
+          return { result: 'lose', text: `Wrong call. For that patient you needed to **${pt.fix.toLowerCase()}**.` };
+        }
+        d.q++;
+        if (d.q === d.cases.length) return { result: 'win', text: 'Both patients made it to the hospital. Great work.' };
+        return { result: 'continue', notice: `Correct. ${pt.fix}. Next patient!` };
       },
     },
 
