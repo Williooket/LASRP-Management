@@ -3862,7 +3862,7 @@ function setupWelcome(ctx) {
 /**
  * GAMES + CURRENCY
  *
- * Currency : /balance /hourly /deposit /withdraw /pay /rob /leaderboard
+ * Currency : /balance /hourly /deposit /withdraw /pay /rob /hack /leaderboard
  *            /economy add|remove|set   (Administrator or ECONOMY_ADMIN_ROLE_IDS)
  * Games    : counting channel, /blackjack, /rps (Rock Paper Scissors vs a friend, optional bet)
  *
@@ -3878,6 +3878,9 @@ function setupWelcome(ctx) {
  *   BLACKJACK_MIN_BET=10
  *   BLACKJACK_MAX_BET=0         0 = no limit
  *   ECONOMY_ADMIN_ROLE_IDS=     roles that can use /economy (Administrator always can)
+ *   HACK_COOLDOWN_MINUTES=120   time between /hack attempts
+ *   HACK_PROTECTION_HOURS=3     how long someone cannot be hacked after a successful hack on them
+ *   HACK_MAX_STEAL=0            most money one hack can take (0 = no limit)
  *
  * Money is saved in data/state.json together with the rest of the bot data.
  */
@@ -3908,6 +3911,9 @@ function setupGames(ctx) {
     bjMinBet: Math.max(1, num('BLACKJACK_MIN_BET', 10)),
     bjMaxBet: Math.max(0, num('BLACKJACK_MAX_BET', 0)),
     ecoAdminRoleIds: ids(process.env.ECONOMY_ADMIN_ROLE_IDS),
+    hackCooldownMs: Math.max(1, num('HACK_COOLDOWN_MINUTES', 120)) * 60_000,
+    hackShieldMs: Math.max(0, num('HACK_PROTECTION_HOURS', 3)) * 3_600_000,
+    hackMaxSteal: Math.max(0, num('HACK_MAX_STEAL', 0)),
   };
 
   const HOUR = 3_600_000;
@@ -3925,6 +3931,7 @@ function setupGames(ctx) {
     const a = (users[id] ||= { wallet: gcfg.startingBalance, bank: 0 });
     a.lastHourly ||= 0;
     a.lastRob ||= 0;
+    a.lastHack ||= 0;
     return a;
   };
   const money = (n) => `${gcfg.symbol}${Math.floor(Number(n) || 0).toLocaleString('en-US')}`;
@@ -4051,6 +4058,11 @@ function setupGames(ctx) {
       .setName('blackjack')
       .setDescription('Play blackjack for money')
       .addStringOption((o) => o.setName('bet').setDescription('Your bet (e.g. 100, 1k, half, all)').setRequired(true).setMaxLength(20))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('hack')
+      .setDescription('Try to hack into someone\'s bank account (3 hard stages)')
+      .addUserOption((o) => o.setName('member').setDescription('Whose bank to hack').setRequired(true))
       .toJSON(),
     new SlashCommandBuilder()
       .setName('rps')
@@ -4573,6 +4585,330 @@ function setupGames(ctx) {
     }
   }
 
+  /* ---------------- hacking (/hack) ---------------- */
+  /*
+   * Three timed stages, played privately by the hacker:
+   *   1. Firewall  - memorise a 5 digit code, then type it on a keypad after it disappears
+   *   2. Password  - crack a 1-100 PIN in 7 guesses (higher / lower hints)
+   *   3. Decrypt   - unscramble a word (2 tries)
+   * Pass all three: steal 5-15% of the target's BANK into your wallet.
+   * Fail any of them (or run out of time): you are traced and pay the target a fine.
+   */
+  const HACK_WORDS = [
+    'FIREWALL', 'MAINFRAME', 'ENCRYPTION', 'PASSWORD', 'DATABASE', 'TERMINAL', 'NETWORK', 'PROTOCOL',
+    'MALWARE', 'BACKDOOR', 'KEYLOGGER', 'BANDWIDTH', 'ALGORITHM', 'SATELLITE', 'OVERRIDE', 'CIPHER',
+    'PAYLOAD', 'EXPLOIT', 'SECURITY', 'PROXY', 'SERVER', 'HARDWARE', 'SOFTWARE', 'BLACKOUT',
+  ];
+  const HACK_MIN_WALLET = 500; // needed to cover the fine if you get traced
+  const HACK_MIN_TARGET_BANK = 1000;
+  const PIN_MAX = 100;
+  const PIN_TRIES = 7;
+  const hacks = new Map(); // hackerId -> session
+
+  function scramble(word) {
+    let out = word;
+    for (let n = 0; n < 20 && out === word; n++) {
+      const a = word.split('');
+      for (let k = a.length - 1; k > 0; k--) {
+        const j = Math.floor(Math.random() * (k + 1));
+        [a[k], a[j]] = [a[j], a[k]];
+      }
+      out = a.join('');
+    }
+    return out;
+  }
+
+  function hackCard(h, { body, rows = [], color = 0x1f8b4c } = {}) {
+    const c = new ContainerBuilder()
+      .setAccentColor(color)
+      .addTextDisplayComponents(
+        text(`## Bank Hack\n> **Target:** <@${h.targetId}>${h.deadline ? `\n> **Time Left:** <t:${unix(h.deadline)}:R>` : ''}`),
+      )
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(text(body));
+    if (rows.length) c.addSeparatorComponents(divider()).addActionRowComponents(...rows);
+    c.addSeparatorComponents(divider()).addTextDisplayComponents(footerLine(Date.now()));
+    return [c];
+  }
+
+  // pushes the latest screen to the hacker (button press, modal or timer)
+  const hackShow = (h, payload, i) => {
+    const msg = { components: payload, flags: V2, allowedMentions: { parse: [] } };
+    return i ? i.update(msg) : h.root.editReply(msg).catch((err) => console.error('[hack edit]', err.message));
+  };
+
+  function hackArm(h, ms) {
+    clearTimeout(h.timer);
+    h.deadline = Date.now() + ms;
+    h.timer = setTimeout(() => {
+      if (hacks.get(h.hackerId) === h) hackFail(h, 'You ran out of time and the bank\'s security traced you.');
+    }, ms);
+  }
+
+  async function hackAnnounce(h, title, body, color) {
+    try {
+      await h.root.channel?.send({
+        components: [gcard(title, body, color)],
+        flags: V2,
+        allowedMentions: { parse: [], users: [h.targetId] },
+      });
+    } catch (err) {
+      console.error('[hack announce]', err.message);
+    }
+  }
+
+  function hackEnd(h) {
+    clearTimeout(h.timer);
+    clearTimeout(h.revealTimer);
+    if (hacks.get(h.hackerId) === h) hacks.delete(h.hackerId);
+  }
+
+  async function hackFail(h, reason, i) {
+    hackEnd(h);
+    const me = acct(h.hackerId);
+    const t = acct(h.targetId);
+    const fine = Math.min(me.wallet, Math.max(1, Math.floor(me.wallet * rand(0.15, 0.3))));
+    me.wallet -= fine;
+    t.wallet += fine;
+    save();
+    await hackShow(
+      h,
+      hackCard({ ...h, deadline: null }, {
+        body: `### Hack Failed\n> ${reason}\n> You were traced and had to pay <@${h.targetId}> **${money(fine)}**.\n> **Wallet:** ${money(me.wallet)}`,
+        color: RED,
+      }),
+      i,
+    );
+    await hackAnnounce(
+      h,
+      'Hack Failed',
+      `> <@${h.hackerId}> tried to hack into <@${h.targetId}>'s bank account but was traced, and paid them **${money(fine)}**.`,
+      RED,
+    );
+  }
+
+  async function hackWin(h, i) {
+    hackEnd(h);
+    const me = acct(h.hackerId);
+    const t = acct(h.targetId);
+    let stolen = Math.max(1, Math.floor(t.bank * rand(0.05, 0.15)));
+    if (gcfg.hackMaxSteal) stolen = Math.min(stolen, gcfg.hackMaxSteal);
+    stolen = Math.min(stolen, t.bank);
+    t.bank -= stolen;
+    me.wallet += stolen;
+    t.hackShieldUntil = Date.now() + gcfg.hackShieldMs;
+    save();
+    await hackShow(
+      h,
+      hackCard({ ...h, deadline: null }, {
+        body:
+          `### Access Granted\n> You broke through all three layers of security and transferred **${money(stolen)}** to your wallet.\n` +
+          `> **Wallet:** ${money(me.wallet)}\n-# Deposit it before someone robs you.`,
+        color: GREEN,
+      }),
+      i,
+    );
+    await hackAnnounce(
+      h,
+      'Bank Breach',
+      `> <@${h.hackerId}> hacked into <@${h.targetId}>'s bank account and stole **${money(stolen)}**!`,
+      GREEN,
+    );
+  }
+
+  /* ---- stage screens ---- */
+
+  function firewallReveal(h) {
+    return hackCard(h, {
+      body:
+        '### Stage 1/3 · Firewall\n> Memorise the access code. It disappears in **4 seconds**.\n' +
+        `# \`${h.data.code.join(' ')}\``,
+    });
+  }
+
+  function firewallKeypad(h) {
+    const entered = h.data.code.map((d, n) => (n < h.data.pos ? d : '_')).join(' ');
+    const key = (d) =>
+      new ButtonBuilder().setCustomId(`hk_key_${h.hackerId}_${d}`).setLabel(String(d)).setStyle(ButtonStyle.Secondary);
+    return hackCard(h, {
+      body: `### Stage 1/3 · Firewall\n> Enter the access code in the right order. One wrong key locks you out.\n> **Entered:** \`${entered}\``,
+      rows: [
+        new ActionRowBuilder().addComponents([0, 1, 2, 3, 4].map(key)),
+        new ActionRowBuilder().addComponents([5, 6, 7, 8, 9].map(key)),
+      ],
+    });
+  }
+
+  function passwordScreen(h, notice = '') {
+    const d = h.data;
+    const tries = d.history.length
+      ? d.history.map((g) => `\`${g.n} ${g.n < d.pin ? 'higher' : 'lower'}\``).join(' ')
+      : '*No guesses yet*';
+    return hackCard(h, {
+      body:
+        `### Stage 2/3 · Password\n> Crack the PIN between **1** and **${PIN_MAX}**. After each guess you learn if the PIN is higher or lower.\n` +
+        `> **Attempts Left:** ${PIN_TRIES - d.history.length}\n> **Guesses:** ${tries}${notice ? `\n-# ${notice}` : ''}`,
+      rows: [
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`hk_guess_${h.hackerId}`).setLabel('Enter PIN').setStyle(ButtonStyle.Primary),
+        ),
+      ],
+    });
+  }
+
+  function decryptScreen(h, notice = '') {
+    const d = h.data;
+    return hackCard(h, {
+      body:
+        `### Stage 3/3 · Decrypt\n> Unscramble the encrypted file name to unlock the vault.\n# \`${d.scrambled}\`\n` +
+        `> **Hint:** ${d.word.length} letters, starts with **${d.word[0]}**\n> **Attempts Left:** ${d.triesLeft}${notice ? `\n-# ${notice}` : ''}`,
+      rows: [
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`hk_word_${h.hackerId}`).setLabel('Decrypt').setStyle(ButtonStyle.Primary),
+        ),
+      ],
+    });
+  }
+
+  function startPassword(h) {
+    h.stage = 2;
+    h.data = { pin: 1 + Math.floor(Math.random() * PIN_MAX), history: [] };
+    hackArm(h, 90_000);
+  }
+
+  function startDecrypt(h) {
+    const word = HACK_WORDS[Math.floor(Math.random() * HACK_WORDS.length)];
+    h.stage = 3;
+    h.data = { word, scrambled: scramble(word), triesLeft: 2 };
+    hackArm(h, 45_000);
+  }
+
+  /* ---- /hack ---- */
+
+  async function handleHack(i) {
+    const target = i.options.getUser('member', true);
+    if (target.bot || target.id === i.user.id) return fail(i, 'You cannot hack that user.');
+    if (hacks.has(i.user.id)) return fail(i, 'You are already in the middle of a hack.');
+    const me = acct(i.user.id);
+    const t = acct(target.id);
+    const next = (me.lastHack || 0) + gcfg.hackCooldownMs;
+    if (Date.now() < next) return fail(i, `Your equipment is still cooling down. You can hack again <t:${unix(next)}:R>.`);
+    if (me.wallet < HACK_MIN_WALLET) {
+      return fail(i, `You need at least **${money(HACK_MIN_WALLET)}** in your wallet to cover the risk of getting traced.`);
+    }
+    if ((t.hackShieldUntil || 0) > Date.now()) {
+      return fail(i, `<@${target.id}>'s bank upgraded its security after a recent breach. Try again <t:${unix(t.hackShieldUntil)}:R>.`);
+    }
+    if (t.bank < HACK_MIN_TARGET_BANK) return fail(i, `<@${target.id}>'s bank account is not worth hacking.`);
+
+    me.lastHack = Date.now();
+    save();
+
+    const h = {
+      hackerId: i.user.id,
+      targetId: target.id,
+      root: i,
+      stage: 1,
+      data: { code: Array.from({ length: 5 }, () => Math.floor(Math.random() * 10)), pos: 0, hidden: false },
+      deadline: null,
+      timer: null,
+      revealTimer: null,
+    };
+    hacks.set(i.user.id, h);
+
+    await i.reply({ components: firewallReveal(h), flags: V2 | EPHEMERAL, allowedMentions: { parse: [] } });
+    h.revealTimer = setTimeout(() => {
+      if (hacks.get(h.hackerId) !== h) return;
+      h.data.hidden = true;
+      hackArm(h, 20_000);
+      hackShow(h, firewallKeypad(h));
+    }, 4_000);
+  }
+
+  async function handleHackButton(i) {
+    const [, action, uid, digit] = i.customId.split('_');
+    if (i.user.id !== uid) return fail(i, 'This is not your hack.');
+    const h = hacks.get(uid);
+    if (!h) return fail(i, 'This hack has already ended.');
+
+    if (action === 'key') {
+      if (h.stage !== 1 || !h.data.hidden) return fail(i, 'Wait for the keypad to appear.');
+      if (Number(digit) !== h.data.code[h.data.pos]) {
+        return hackFail(h, `Wrong key. The code was \`${h.data.code.join(' ')}\` and the firewall locked you out.`, i);
+      }
+      h.data.pos++;
+      if (h.data.pos < h.data.code.length) return hackShow(h, firewallKeypad(h), i);
+      startPassword(h);
+      return hackShow(h, passwordScreen(h, 'Firewall bypassed.'), i);
+    }
+
+    if (action === 'guess' && h.stage === 2) {
+      return i.showModal(
+        new ModalBuilder()
+          .setCustomId(`hkm_pin_${uid}`)
+          .setTitle('Crack the PIN')
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId('value')
+                .setLabel(`Your guess (1 to ${PIN_MAX})`)
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true)
+                .setMaxLength(3),
+            ),
+          ),
+      );
+    }
+
+    if (action === 'word' && h.stage === 3) {
+      return i.showModal(
+        new ModalBuilder()
+          .setCustomId(`hkm_word_${uid}`)
+          .setTitle('Decrypt the File')
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId('value')
+                .setLabel('The unscrambled word')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true)
+                .setMaxLength(20),
+            ),
+          ),
+      );
+    }
+
+    return fail(i, 'That step is over.');
+  }
+
+  async function handleHackModal(i) {
+    const [, kind, uid] = i.customId.split('_');
+    const h = hacks.get(uid);
+    if (!h || i.user.id !== uid) return fail(i, 'This hack has already ended.');
+    const value = i.fields.getTextInputValue('value').trim();
+
+    if (kind === 'pin' && h.stage === 2) {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 1 || n > PIN_MAX) return hackShow(h, passwordScreen(h, `Enter a whole number from 1 to ${PIN_MAX}.`), i);
+      if (n === h.data.pin) {
+        startDecrypt(h);
+        return hackShow(h, decryptScreen(h, 'Password cracked.'), i);
+      }
+      h.data.history.push({ n });
+      if (h.data.history.length >= PIN_TRIES) return hackFail(h, `You ran out of attempts. The PIN was **${h.data.pin}**.`, i);
+      return hackShow(h, passwordScreen(h, `${n} is wrong. The PIN is ${n < h.data.pin ? 'higher' : 'lower'}.`), i);
+    }
+
+    if (kind === 'word' && h.stage === 3) {
+      if (value.toUpperCase().replace(/[^A-Z]/g, '') === h.data.word) return hackWin(h, i);
+      h.data.triesLeft--;
+      if (h.data.triesLeft <= 0) return hackFail(h, `Decryption failed. The word was **${h.data.word}**.`, i);
+      return hackShow(h, decryptScreen(h, `"${clean(value, 20)}" is wrong.`), i);
+    }
+
+    return fail(i, 'That step is over.');
+  }
+
   /* ---------------- router ---------------- */
 
   const HANDLERS = {
@@ -4586,6 +4922,7 @@ function setupGames(ctx) {
     economy: handleEconomy,
     blackjack: handleBlackjack,
     rps: handleRps,
+    hack: handleHack,
   };
 
   client.on('interactionCreate', async (i) => {
@@ -4593,6 +4930,8 @@ function setupGames(ctx) {
       if (i.isChatInputCommand() && HANDLERS[i.commandName]) return await HANDLERS[i.commandName](i);
       if (i.isButton() && i.customId.startsWith('bj_')) return await handleBlackjackButton(i);
       if (i.isButton() && i.customId.startsWith('rps_')) return await handleRpsButton(i);
+      if (i.isButton() && i.customId.startsWith('hk_')) return await handleHackButton(i);
+      if (i.isModalSubmit() && i.customId.startsWith('hkm_')) return await handleHackModal(i);
     } catch (err) {
       console.error('[games]', err);
       const payload = { content: 'Something went wrong. Please try again.', flags: EPHEMERAL };
