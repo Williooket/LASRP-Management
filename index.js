@@ -3872,7 +3872,7 @@ function setupWelcome(ctx) {
 /**
  * GAMES + CURRENCY
  *
- * Currency : /balance /hourly /deposit /withdraw /pay /rob /hack /leaderboard
+ * Currency : /balance /hourly /deposit /withdraw /pay /rob /hack /leaderboard /job /work
  *            /economy add|remove|set   (Administrator or ECONOMY_ADMIN_ROLE_IDS)
  * Games    : counting channel, /blackjack, /rps (Rock Paper Scissors vs a friend, optional bet)
  *
@@ -3891,6 +3891,10 @@ function setupWelcome(ctx) {
  *   HACK_COOLDOWN_MINUTES=120   time between /hack attempts
  *   HACK_PROTECTION_HOURS=3     how long someone cannot be hacked after a successful hack on them
  *   HACK_MAX_STEAL=0            most money one hack can take (0 = no limit)
+ *   JOB_COOLDOWN_MINUTES=60     time between /work shifts
+ *   JOB_SWITCH_HOURS=6          how long before someone can change jobs again
+ *   JOB_PAY_POLICE=250-500      pay range per job (min-max). Also: JOB_PAY_FIREFIGHTER, JOB_PAY_PARAMEDIC,
+ *                               JOB_PAY_MECHANIC, JOB_PAY_TAXI, JOB_PAY_DISPATCHER
  *
  * Money is saved in data/state.json together with the rest of the bot data.
  */
@@ -3924,6 +3928,8 @@ function setupGames(ctx) {
     hackCooldownMs: Math.max(1, num('HACK_COOLDOWN_MINUTES', 120)) * 60_000,
     hackShieldMs: Math.max(0, num('HACK_PROTECTION_HOURS', 3)) * 3_600_000,
     hackMaxSteal: Math.max(0, num('HACK_MAX_STEAL', 0)),
+    workCooldownMs: Math.max(1, num('JOB_COOLDOWN_MINUTES', 60)) * 60_000,
+    jobSwitchMs: Math.max(0, num('JOB_SWITCH_HOURS', 6)) * 3_600_000,
   };
 
   const HOUR = 3_600_000;
@@ -4075,6 +4081,32 @@ function setupGames(ctx) {
       .addUserOption((o) => o.setName('member').setDescription('Whose bank to hack').setRequired(true))
       .toJSON(),
     new SlashCommandBuilder()
+      .setName('job')
+      .setDescription('Jobs: see them, apply for one, or quit')
+      .addSubcommand((s) => s.setName('list').setDescription('See every job and what it pays'))
+      .addSubcommand((s) =>
+        s
+          .setName('apply')
+          .setDescription('Pick your job')
+          .addStringOption((o) =>
+            o
+              .setName('job')
+              .setDescription('The job you want')
+              .setRequired(true)
+              .addChoices(
+                { name: 'Police Officer', value: 'police' },
+                { name: 'Firefighter', value: 'firefighter' },
+                { name: 'Paramedic', value: 'paramedic' },
+                { name: 'Mechanic', value: 'mechanic' },
+                { name: 'Taxi Driver', value: 'taxi' },
+                { name: 'Dispatcher', value: 'dispatcher' },
+              ),
+          ),
+      )
+      .addSubcommand((s) => s.setName('quit').setDescription('Quit your job'))
+      .toJSON(),
+    new SlashCommandBuilder().setName('work').setDescription('Work a shift at your job').toJSON(),
+    new SlashCommandBuilder()
       .setName('rps')
       .setDescription('Challenge someone to Rock Paper Scissors')
       .addUserOption((o) => o.setName('opponent').setDescription('Who to challenge').setRequired(true))
@@ -4093,6 +4125,7 @@ function setupGames(ctx) {
       `> **Bank:** ${money(a.bank)}`,
       `> **Net Worth:** ${money(a.wallet + a.bank)}`,
     ];
+    if (a.job && JOBS[a.job]) lines.push(`> **Job:** ${JOBS[a.job].name}`);
     if (user.id === i.user.id) {
       const next = a.lastHourly + HOUR;
       lines.push(`> **Hourly Reward:** ${Date.now() >= next ? 'Ready to claim' : `ready <t:${unix(next)}:R>`}`);
@@ -4919,6 +4952,449 @@ function setupGames(ctx) {
     return fail(i, 'That step is over.');
   }
 
+  /* ---------------- jobs (/job, /work) ---------------- */
+  /*
+   * Pick a job with /job apply, then /work once per cooldown. Every job is its own quick minigame:
+   *   Police Officer - memorise a BOLO, then pick the right suspect from 4 traffic stops
+   *   Firefighter    - put out every fire on a 3x3 grid before it spreads (fires can spread as you work)
+   *   Paramedic      - work out the right medication dose for the patient
+   *   Mechanic       - memorise the wiring order, then reconnect the wires
+   *   Taxi Driver    - pick the fastest route from distance and speed
+   *   Dispatcher     - answer 2 radio 10-code questions in a row
+   * Success pays a random amount in the job's range (+5% per successful shift in a row, max +25%).
+   * Failure (or running out of time) pays a quarter of the job's minimum and resets the streak.
+   */
+  const payRange = (key, dmin, dmax) => {
+    const m = env(`JOB_PAY_${key}`).match(/(\d+)\D+(\d+)/);
+    let lo = m ? Number(m[1]) : dmin;
+    let hi = m ? Number(m[2]) : dmax;
+    if (lo > hi) [lo, hi] = [hi, lo];
+    return [lo, hi];
+  };
+  const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+  const shuffle = (arr) => {
+    const a = [...arr];
+    for (let k = a.length - 1; k > 0; k--) {
+      const j = Math.floor(Math.random() * (k + 1));
+      [a[k], a[j]] = [a[j], a[k]];
+    }
+    return a;
+  };
+  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  const workSessions = new Map(); // userId -> shift
+
+  const wbtn = (s, value, label, style = ButtonStyle.Secondary, disabled = false) =>
+    new ButtonBuilder()
+      .setCustomId(`wk_${s.userId}_${s.id}_${value}`)
+      .setLabel(label)
+      .setStyle(style)
+      .setDisabled(disabled);
+  const rowsOf = (buttons, size) => {
+    const rows = [];
+    for (let k = 0; k < buttons.length; k += size) rows.push(new ActionRowBuilder().addComponents(buttons.slice(k, k + size)));
+    return rows;
+  };
+
+  /* ---- Police Officer ---- */
+  const SHIRTS = ['red', 'blue', 'green', 'black', 'white', 'yellow'];
+  const HATS = ['a cap', 'a beanie', 'no hat', 'a cowboy hat'];
+  const CARS = ['sedan', 'pickup truck', 'motorbike', 'SUV', 'van'];
+  const suspectLabel = (x) => `${cap(x.shirt)} shirt, ${x.hat}, ${x.car}`;
+
+  /* ---- Mechanic ---- */
+  const WIRES = ['Red', 'Blue', 'Green', 'Yellow', 'White', 'Black'];
+
+  /* ---- Dispatcher (standard APCO ten-codes) ---- */
+  const TEN_CODES = {
+    '10-1': 'Poor reception',
+    '10-4': 'Acknowledged',
+    '10-6': 'Busy',
+    '10-7': 'Out of service',
+    '10-8': 'In service',
+    '10-9': 'Repeat your last message',
+    '10-20': 'Location',
+    '10-22': 'Disregard',
+  };
+
+  const JOBS = {
+    police: {
+      name: 'Police Officer',
+      pay: payRange('POLICE', 250, 500),
+      about: 'Memorise the BOLO, then pick the right suspect out of four traffic stops.',
+      memoryMs: 5_000,
+      timeMs: 15_000,
+      setup() {
+        const suspect = { shirt: pick(SHIRTS), hat: pick(HATS), car: pick(CARS) };
+        const options = [suspect];
+        const keys = ['shirt', 'hat', 'car'];
+        const pools = { shirt: SHIRTS, hat: HATS, car: CARS };
+        while (options.length < 4) {
+          const k = pick(keys);
+          const decoy = { ...suspect, [k]: pick(pools[k].filter((v) => v !== suspect[k])) };
+          if (!options.some((o) => suspectLabel(o) === suspectLabel(decoy))) options.push(decoy);
+        }
+        const shuffled = shuffle(options);
+        return { phase: 'show', suspect, options: shuffled, correct: shuffled.indexOf(suspect) };
+      },
+      screen(s, notice) {
+        const d = s.data;
+        if (d.phase === 'show') {
+          return workCard(s, {
+            body: `### BOLO Received\n> Memorise the suspect. The description disappears in **5 seconds**.\n# ${suspectLabel(d.suspect)}`,
+          });
+        }
+        return workCard(s, {
+          body: `### Traffic Stops\n> Four vehicles were pulled over. Which one is your suspect?${notice ? `\n-# ${notice}` : ''}`,
+          rows: rowsOf(d.options.map((o, n) => wbtn(s, n, suspectLabel(o))), 2),
+        });
+      },
+      answer(s, value) {
+        const d = s.data;
+        if (Number(value) === d.correct) return { result: 'win', text: 'You arrested the right suspect. Good police work.' };
+        return { result: 'lose', text: `Wrong person. The suspect was **${suspectLabel(d.suspect)}**.` };
+      },
+    },
+
+    firefighter: {
+      name: 'Firefighter',
+      pay: payRange('FIREFIGHTER', 250, 500),
+      about: 'Put out every fire on the grid before it spreads. Spraying empty rooms wastes water.',
+      timeMs: 15_000,
+      setup() {
+        return { fires: new Set(shuffle([...Array(9).keys()]).slice(0, 4)), out: new Set(), wasted: 0, spread: 0 };
+      },
+      screen(s, notice) {
+        const d = s.data;
+        const left = [...d.fires].filter((t) => !d.out.has(t)).length;
+        const tiles = [...Array(9).keys()].map((t) => {
+          if (d.out.has(t)) return wbtn(s, t, 'OUT', ButtonStyle.Success, true);
+          if (d.fires.has(t)) return wbtn(s, t, 'FIRE', ButtonStyle.Danger);
+          return wbtn(s, t, '·', ButtonStyle.Secondary);
+        });
+        return workCard(s, {
+          body:
+            '### Structure Fire\n> Put out every fire before the building is lost. Fires can spread while you work, and spraying an empty room wastes water.\n' +
+            `> **Fires Left:** ${left} · **Water Wasted:** ${d.wasted}/2${notice ? `\n-# ${notice}` : ''}`,
+          rows: rowsOf(tiles, 3),
+        });
+      },
+      answer(s, value) {
+        const d = s.data;
+        const t = Number(value);
+        if (d.fires.has(t) && !d.out.has(t)) {
+          d.out.add(t);
+          let notice = 'Fire out.';
+          // the fire can spread to an empty room (at most 3 times per shift)
+          const empty = [...Array(9).keys()].filter((x) => !d.fires.has(x));
+          if (d.spread < 3 && empty.length && Math.random() < 0.35) {
+            d.fires.add(pick(empty));
+            d.spread++;
+            notice = 'Fire out, but the flames spread to another room!';
+          }
+          if ([...d.fires].every((x) => d.out.has(x))) {
+            return { result: 'win', text: `The building is saved. You put out ${d.fires.size} fires with ${d.wasted} water wasted.` };
+          }
+          return { result: 'continue', notice };
+        }
+        d.wasted++;
+        if (d.wasted > 2) return { result: 'lose', text: 'You ran out of water and the fire took the building.' };
+        return { result: 'continue', notice: 'That room was empty. Water wasted.' };
+      },
+    },
+
+    paramedic: {
+      name: 'Paramedic',
+      pay: payRange('PARAMEDIC', 300, 550),
+      about: 'Work out the correct medication dose for your patient before time runs out.',
+      timeMs: 15_000,
+      setup() {
+        const weight = 50 + 5 * Math.floor(Math.random() * 13); // 50-110 kg
+        const per = pick([0.5, 1, 1.5, 2]);
+        const right = weight * per;
+        const wrong = new Set();
+        for (const v of [right * 0.5, right * 1.5, right + weight * 0.5, right - weight * 0.5, right * 2, right + 10, right - 10]) {
+          if (v > 0 && v !== right) wrong.add(v);
+        }
+        const options = shuffle([right, ...shuffle([...wrong]).slice(0, 3)]);
+        return { weight, per, right, options };
+      },
+      screen(s, notice) {
+        const d = s.data;
+        return workCard(s, {
+          body:
+            `### Medical Call\n> Your patient weighs **${d.weight} kg** and needs **${d.per} mg per kg** of medication.\n> What is the correct dose?${
+              notice ? `\n-# ${notice}` : ''
+            }`,
+          rows: rowsOf(d.options.map((v, n) => wbtn(s, n, `${v} mg`)), 4),
+        });
+      },
+      answer(s, value) {
+        const d = s.data;
+        if (d.options[Number(value)] === d.right) return { result: 'win', text: `Correct dose of **${d.right} mg**. The patient is stable.` };
+        return { result: 'lose', text: `Wrong dose. ${d.weight} kg × ${d.per} mg = **${d.right} mg**.` };
+      },
+    },
+
+    mechanic: {
+      name: 'Mechanic',
+      pay: payRange('MECHANIC', 200, 450),
+      about: 'Memorise the wiring order, then reconnect the wires without a mistake.',
+      memoryMs: 4_000,
+      timeMs: 15_000,
+      setup() {
+        return { phase: 'show', order: shuffle(WIRES).slice(0, 4), pos: 0 };
+      },
+      screen(s, notice) {
+        const d = s.data;
+        if (d.phase === 'show') {
+          return workCard(s, {
+            body: `### Engine Repair\n> Memorise the wiring order. It disappears in **4 seconds**.\n# ${d.order.join(' → ')}`,
+          });
+        }
+        const done = d.order.map((w, n) => (n < d.pos ? w : '___')).join(' → ');
+        return workCard(s, {
+          body: `### Engine Repair\n> Reconnect the wires in the right order. One wrong wire and the engine sparks.\n> **Connected:** \`${done}\`${
+            notice ? `\n-# ${notice}` : ''
+          }`,
+          rows: rowsOf(WIRES.map((w) => wbtn(s, w, w)), 3),
+        });
+      },
+      answer(s, value) {
+        const d = s.data;
+        if (value !== d.order[d.pos]) return { result: 'lose', text: `Sparks fly! The order was **${d.order.join(' → ')}**.` };
+        d.pos++;
+        if (d.pos === d.order.length) return { result: 'win', text: 'The engine roars back to life. Customer is happy.' };
+        return { result: 'continue', notice: `${value} connected.` };
+      },
+    },
+
+    taxi: {
+      name: 'Taxi Driver',
+      pay: payRange('TAXI', 150, 400),
+      about: 'Your passenger is in a hurry. Pick the fastest route from its distance and speed.',
+      timeMs: 15_000,
+      setup() {
+        for (;;) {
+          const routes = ['A', 'B', 'C'].map((name) => {
+            const km = 5 + Math.floor(Math.random() * 16);
+            const kmh = pick([30, 40, 50, 60]);
+            return { name, km, kmh, min: Math.round((km / kmh) * 600) / 10 };
+          });
+          const sorted = [...routes].sort((x, y) => x.min - y.min);
+          if (sorted[1].min - sorted[0].min >= 1) return { routes, best: sorted[0].name };
+        }
+      },
+      screen(s, notice) {
+        const d = s.data;
+        return workCard(s, {
+          body:
+            '### Taxi Fare\n> Your passenger is late for a flight. Pick the **fastest** route.\n' +
+            d.routes.map((r) => `> **Route ${r.name}:** ${r.km} km at ${r.kmh} km/h`).join('\n') +
+            (notice ? `\n-# ${notice}` : ''),
+          rows: rowsOf(d.routes.map((r) => wbtn(s, r.name, `Route ${r.name}`)), 3),
+        });
+      },
+      answer(s, value) {
+        const d = s.data;
+        const r = d.routes.find((x) => x.name === value);
+        const best = d.routes.find((x) => x.name === d.best);
+        if (value === d.best) return { result: 'win', text: `You made it in **${r.min} minutes**. Your passenger left a big tip.` };
+        return { result: 'lose', text: `Route ${r.name} took ${r.min} minutes. Route ${best.name} was fastest at **${best.min} minutes**.` };
+      },
+    },
+
+    dispatcher: {
+      name: 'Dispatcher',
+      pay: payRange('DISPATCHER', 200, 400),
+      about: 'Answer two radio ten-code questions in a row without a mistake.',
+      timeMs: 20_000,
+      setup() {
+        const codes = shuffle(Object.keys(TEN_CODES)).slice(0, 2);
+        return { codes, q: 0, options: [] };
+      },
+      screen(s, notice) {
+        const d = s.data;
+        const code = d.codes[d.q];
+        if (!d.options.length || d.options.code !== code) {
+          const wrong = shuffle(Object.keys(TEN_CODES).filter((c) => c !== code)).slice(0, 3);
+          d.options = shuffle([code, ...wrong]);
+          d.options.code = code;
+        }
+        return workCard(s, {
+          body: `### Radio Traffic\n> A unit radios in: **"${code}"**. What does it mean?\n> Question ${d.q + 1} of 2${notice ? `\n-# ${notice}` : ''}`,
+          rows: rowsOf(d.options.map((c, n) => wbtn(s, n, TEN_CODES[c])), 2),
+        });
+      },
+      answer(s, value) {
+        const d = s.data;
+        const code = d.codes[d.q];
+        if (d.options[Number(value)] !== code) {
+          return { result: 'lose', text: `Wrong. **${code}** means **${TEN_CODES[code]}**. The unit is confused.` };
+        }
+        d.q++;
+        if (d.q === d.codes.length) return { result: 'win', text: 'Clear radio traffic all shift. The units are happy.' };
+        return { result: 'continue', notice: `Correct, ${code} means ${TEN_CODES[code]}.` };
+      },
+    },
+  };
+
+  function workCard(s, { body, rows = [], color = cfg.color } = {}) {
+    const job = JOBS[s.job];
+    const c = new ContainerBuilder()
+      .setAccentColor(color)
+      .addTextDisplayComponents(text(`## ${job.name} | Shift${s.deadline ? `\n> **Time Left:** <t:${unix(s.deadline)}:R>` : ''}`))
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(text(body));
+    if (rows.length) c.addSeparatorComponents(divider()).addActionRowComponents(...rows);
+    c.addSeparatorComponents(divider()).addTextDisplayComponents(footerLine(Date.now()));
+    return [c];
+  }
+
+  const workShow = (s, payload, i) => {
+    const msg = { components: payload, flags: V2, allowedMentions: { parse: [] } };
+    return i ? i.update(msg) : s.root.editReply(msg).catch((err) => console.error('[work edit]', err.message));
+  };
+
+  function workArm(s, ms) {
+    clearTimeout(s.timer);
+    s.deadline = Date.now() + ms;
+    s.timer = setTimeout(() => {
+      if (workSessions.get(s.userId) === s) workFinish(s, false, 'You ran out of time.');
+    }, ms);
+  }
+
+  async function workFinish(s, won, reason, i) {
+    clearTimeout(s.timer);
+    clearTimeout(s.revealTimer);
+    if (workSessions.get(s.userId) === s) workSessions.delete(s.userId);
+    const job = JOBS[s.job];
+    const a = acct(s.userId);
+    const [lo, hi] = job.pay;
+    let pay;
+    let streakLine;
+    if (won) {
+      const base = lo + Math.floor(Math.random() * (hi - lo + 1));
+      const streak = Math.min(a.workStreak || 0, 5);
+      const bonus = Math.floor(base * 0.05 * streak);
+      pay = base + bonus;
+      a.workStreak = (a.workStreak || 0) + 1;
+      streakLine = `> **Streak:** ${a.workStreak} shift${a.workStreak === 1 ? '' : 's'} in a row${bonus ? ` (+${money(bonus)} bonus)` : ''}`;
+    } else {
+      pay = Math.floor(lo * 0.25);
+      a.workStreak = 0;
+      streakLine = '> **Streak:** reset';
+    }
+    a.wallet += pay;
+    a.shifts = (a.shifts || 0) + 1;
+    save();
+    return workShow(
+      s,
+      workCard({ ...s, deadline: null }, {
+        body:
+          `### ${won ? 'Shift Complete' : 'Rough Shift'}\n> ${reason}\n` +
+          `> **Earned:** ${money(pay)}${won ? '' : ' (partial pay)'}\n${streakLine}\n` +
+          `> **Wallet:** ${money(a.wallet)}\n-# Next shift <t:${unix(a.lastWork + gcfg.workCooldownMs)}:R>.`,
+        color: won ? GREEN : RED,
+      }),
+      i,
+    );
+  }
+
+  async function handleWork(i) {
+    const a = acct(i.user.id);
+    const job = JOBS[a.job];
+    if (!job) return fail(i, 'You do not have a job yet. See them with `/job list`, then pick one with `/job apply`.');
+    if (workSessions.has(i.user.id)) return fail(i, 'You are already working a shift.');
+    const next = (a.lastWork || 0) + gcfg.workCooldownMs;
+    if (Date.now() < next) return fail(i, `You are off the clock. Your next shift starts <t:${unix(next)}:R>.`);
+
+    a.lastWork = Date.now();
+    save();
+    const s = {
+      id: randomBytes(3).toString('hex'),
+      userId: i.user.id,
+      job: a.job,
+      root: i,
+      data: job.setup(),
+      deadline: null,
+      timer: null,
+      revealTimer: null,
+    };
+    workSessions.set(i.user.id, s);
+
+    if (job.memoryMs) {
+      await i.reply({ components: job.screen(s), flags: V2 | EPHEMERAL, allowedMentions: { parse: [] } });
+      s.revealTimer = setTimeout(() => {
+        if (workSessions.get(s.userId) !== s) return;
+        s.data.phase = 'answer';
+        workArm(s, job.timeMs);
+        workShow(s, job.screen(s));
+      }, job.memoryMs);
+    } else {
+      workArm(s, job.timeMs);
+      await i.reply({ components: job.screen(s), flags: V2 | EPHEMERAL, allowedMentions: { parse: [] } });
+    }
+  }
+
+  async function handleWorkButton(i) {
+    const [, uid, sid, value] = i.customId.split('_');
+    if (i.user.id !== uid) return fail(i, 'This is not your shift.');
+    const s = workSessions.get(uid);
+    if (!s || s.id !== sid) return fail(i, 'This shift has already ended.');
+    const job = JOBS[s.job];
+    if (job.memoryMs && s.data.phase !== 'answer') return fail(i, 'Wait for the description to disappear first.');
+    const r = job.answer(s, value);
+    if (r.result === 'continue') return workShow(s, job.screen(s, r.notice), i);
+    return workFinish(s, r.result === 'win', r.text, i);
+  }
+
+  async function handleJob(i) {
+    const sub = i.options.getSubcommand();
+    const a = acct(i.user.id);
+
+    if (sub === 'list') {
+      const lines = Object.entries(JOBS).map(
+        ([key, j]) =>
+          `**${j.name}**${a.job === key ? ' *(your job)*' : ''} · ${money(j.pay[0])} to ${money(j.pay[1])} per shift\n> ${j.about}`,
+      );
+      return send(
+        i,
+        'Jobs',
+        `${lines.join('\n\n')}\n\n-# Pick one with /job apply, then use /work every ${Math.round(gcfg.workCooldownMs / 60_000)} minutes. ` +
+          'Successful shifts in a row earn up to +25% bonus pay.',
+        { eph: true },
+      );
+    }
+
+    if (sub === 'apply') {
+      const key = i.options.getString('job', true);
+      const job = JOBS[key];
+      if (!job) return fail(i, 'That job does not exist.');
+      if (a.job === key) return fail(i, `You already work as a **${job.name}**.`);
+      const next = (a.lastJobChange || 0) + gcfg.jobSwitchMs;
+      if (a.job && Date.now() < next) return fail(i, `You can change jobs again <t:${unix(next)}:R>.`);
+      a.job = key;
+      a.lastJobChange = Date.now();
+      a.workStreak = 0;
+      save();
+      return send(
+        i,
+        "You're Hired",
+        `> <@${i.user.id}> now works as a **${job.name}**.\n> **Pay:** ${money(job.pay[0])} to ${money(job.pay[1])} per shift\n> ${job.about}\n-# Use /work to start your first shift.`,
+        { color: GREEN },
+      );
+    }
+
+    if (sub === 'quit') {
+      if (!a.job) return fail(i, 'You do not have a job.');
+      const old = JOBS[a.job]?.name || 'your job';
+      a.job = null;
+      a.workStreak = 0;
+      save();
+      return send(i, 'You Quit', `> You quit your job as a **${old}**.`, { eph: true });
+    }
+  }
+
   /* ---------------- router ---------------- */
 
   const HANDLERS = {
@@ -4933,6 +5409,8 @@ function setupGames(ctx) {
     blackjack: handleBlackjack,
     rps: handleRps,
     hack: handleHack,
+    job: handleJob,
+    work: handleWork,
   };
 
   client.on('interactionCreate', async (i) => {
@@ -4941,6 +5419,7 @@ function setupGames(ctx) {
       if (i.isButton() && i.customId.startsWith('bj_')) return await handleBlackjackButton(i);
       if (i.isButton() && i.customId.startsWith('rps_')) return await handleRpsButton(i);
       if (i.isButton() && i.customId.startsWith('hk_')) return await handleHackButton(i);
+      if (i.isButton() && i.customId.startsWith('wk_')) return await handleWorkButton(i);
       if (i.isModalSubmit() && i.customId.startsWith('hkm_')) return await handleHackModal(i);
     } catch (err) {
       console.error('[games]', err);
