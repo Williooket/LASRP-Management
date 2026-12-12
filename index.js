@@ -5232,6 +5232,91 @@ function setupErlcAuto(ctx) {
 }
 
 /* ================================================================== */
+/* DIRECT MESSAGES (/dm)                                              */
+/* ================================================================== */
+
+/**
+ * /dm member message [show_sender]
+ *   Sends a member a private message from the bot, as a branded card.
+ *   Management only (MGMT_ROLE_IDS or Administrator). Use \n in the message for a new line.
+ *   Every DM is logged to the event log channel (EVENT_LOG_CHANNEL_ID) and the console.
+ */
+function setupDm(ctx) {
+  commands.push(
+    new SlashCommandBuilder()
+      .setName('dm')
+      .setDescription('Send a member a direct message from the bot (management only)')
+      .addUserOption((o) => o.setName('member').setDescription('Who to message').setRequired(true))
+      .addStringOption((o) =>
+        o.setName('message').setDescription('The message (use \\n for a new line)').setRequired(true).setMaxLength(1800),
+      )
+      .addBooleanOption((o) =>
+        o.setName('show_sender').setDescription('Show your name on the message (default: no, sent as the management team)'),
+      )
+      .toJSON(),
+  );
+
+  function buildDm(body, guildName, senderId) {
+    const c = shell(cfg.color)
+      .addTextDisplayComponents(text(`## Message from ${guildName}\n${body.split('\n').map((l) => `> ${l}`).join('\n')}`))
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(
+        text(`-# ${senderId ? `Sent by <@${senderId}> on behalf of the management team.` : 'Sent by the management team.'} Replies to this bot are not read.`),
+      );
+    withFooter(c);
+    c.addTextDisplayComponents(footerLine(Date.now()));
+    return [c];
+  }
+
+  client.on('interactionCreate', async (i) => {
+    if (!i.isChatInputCommand() || i.commandName !== 'dm') return;
+    try {
+      if (!isMgmt(i.member)) {
+        return i.reply({ content: 'This command is restricted to management.', flags: EPHEMERAL });
+      }
+      const target = i.options.getUser('member', true);
+      if (target.bot) return i.reply({ content: 'You cannot DM a bot.', flags: EPHEMERAL });
+      const body = i.options.getString('message', true).replace(/\\n/g, '\n').trim();
+      const showSender = i.options.getBoolean('show_sender') ?? false;
+
+      await i.deferReply({ flags: EPHEMERAL });
+      try {
+        await target.send({
+          components: buildDm(body, i.guild.name, showSender ? i.user.id : null),
+          flags: V2,
+          allowedMentions: { parse: [] },
+        });
+      } catch (err) {
+        console.error(`[dm] ${target.id}: ${err.message}`);
+        return i.editReply(`I could not DM <@${target.id}>. Their DMs are probably closed.`);
+      }
+
+      console.log(`[dm] ${i.user.tag} (${i.user.id}) messaged ${target.tag} (${target.id}): ${clean(body, 200)}`);
+      ctx.logEvent?.(
+        'Direct Message Sent',
+        [
+          `> **To:** <@${target.id}> · \`${target.id}\``,
+          `> **By:** <@${i.user.id}>${showSender ? '' : ' (sent anonymously)'}`,
+          `> **Message:**`,
+          body
+            .slice(0, 1500)
+            .split('\n')
+            .map((l) => `> ${l}`)
+            .join('\n'),
+        ],
+        cfg.color,
+      );
+      return i.editReply(`Message sent to <@${target.id}>.`);
+    } catch (err) {
+      console.error('[dm]', err);
+      const payload = { content: 'Something went wrong. Check the bot console.', flags: EPHEMERAL };
+      if (i.deferred || i.replied) i.followUp(payload).catch(() => {});
+      else i.reply(payload).catch(() => {});
+    }
+  });
+}
+
+/* ================================================================== */
 /* START                                                            */
 /* ================================================================== */
 
@@ -5292,6 +5377,9 @@ setupGames(extraCtx);
 
 // ER:LC automation dashboard (/erlc-dashboard) - see the ER:LC AUTOMATION section above
 setupErlcAuto(extraCtx);
+
+// /dm - see the DIRECT MESSAGES section above
+setupDm(extraCtx);
 
 client.login(cfg.token).catch((err) => {
   console.error(`\nLogin failed: ${err.message}`);
