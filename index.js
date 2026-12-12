@@ -1044,6 +1044,9 @@ async function sendKickBan(entries) {
   }
 }
 
+// set by the ER:LC AUTOMATION section: gets every new in-game join
+let onErlcJoins = null;
+
 async function pollLogs(full) {
   const L = state.logs;
   const seen = new Set(L.seen);
@@ -1064,6 +1067,14 @@ async function pollLogs(full) {
   L.seeded = true;
   save();
   if (first) return;
+
+  if (onErlcJoins) {
+    try {
+      onErlcJoins(fresh.join.filter((e) => e.join));
+    } catch (err) {
+      console.error('[erlc joins]', err.message);
+    }
+  }
 
   const byTs = (a, b) => a.ts - b.ts;
   fresh.join.sort(byTs);
@@ -3630,6 +3641,7 @@ function setupEmbeds(ctx) {
     '- [**Los Angeles Fire Department**](https://discord.gg/J4BZmEcxY)',
     '- [**Los Angeles Police Department**](https://discord.gg/hu37p3Z99S)',
     '- [**Los Angeles SWAT Department**](https://discord.gg/9bzQ8SHaf)',
+    '- [**Los Angeles EMS Department**](https://discord.gg/Fz3Scc8b)',
     '',
     '> Here are all of the **LASRP Departments**! If you would like to open a new Department or manage one, please open a __Directive+__ ticket in <#1555195399520784436>.',
   ].join('\n');
@@ -3844,6 +3856,1033 @@ function setupWelcome(ctx) {
 }
 
 /* ================================================================== */
+/* GAMES + CURRENCY                                                   */
+/* ================================================================== */
+
+/**
+ * GAMES + CURRENCY
+ *
+ * Currency : /balance /hourly /deposit /withdraw /pay /rob /leaderboard
+ *            /economy add|remove|set   (Administrator or ECONOMY_ADMIN_ROLE_IDS)
+ * Games    : counting channel, /blackjack, /rps (Rock Paper Scissors vs a friend, optional bet)
+ *
+ * .env (all optional except the channels you want to use):
+ *   COUNTING_CHANNEL_ID=        channel for the counting game
+ *   BLACKJACK_CHANNEL_ID=       /blackjack only works here (blank = anywhere)
+ *   CURRENCY_SYMBOL=$
+ *   STARTING_BALANCE=0
+ *   HOURLY_DEFAULT_REWARD=100   hourly amount for people without a reward role (0 = nothing)
+ *   HOURLY_ROLE_REWARDS=roleid:500,roleid:1000   highest matching role wins
+ *   ROB_COOLDOWN_MINUTES=60
+ *   ROB_SUCCESS_CHANCE=45       percent
+ *   BLACKJACK_MIN_BET=10
+ *   BLACKJACK_MAX_BET=0         0 = no limit
+ *   ECONOMY_ADMIN_ROLE_IDS=     roles that can use /economy (Administrator always can)
+ *
+ * Money is saved in data/state.json together with the rest of the bot data.
+ */
+function setupGames(ctx) {
+  const ids = (v) => [...new Set(String(v ?? '').match(/\d{17,20}/g) || [])];
+  const num = (k, d) => {
+    const raw = env(k);
+    const n = Number(raw);
+    return raw !== '' && Number.isFinite(n) ? n : d;
+  };
+  function parseRoleRewards(v) {
+    return String(v || '')
+      .split(',')
+      .map((s) => s.trim().match(/(\d{17,20})\D+(\d+)/))
+      .filter(Boolean)
+      .map((m) => ({ roleId: m[1], amount: Number(m[2]) }));
+  }
+
+  const gcfg = {
+    countingChannelId: env('COUNTING_CHANNEL_ID'),
+    blackjackChannelId: env('BLACKJACK_CHANNEL_ID'),
+    symbol: env('CURRENCY_SYMBOL') || '$',
+    startingBalance: Math.max(0, num('STARTING_BALANCE', 0)),
+    hourlyDefault: Math.max(0, num('HOURLY_DEFAULT_REWARD', 100)),
+    hourlyRoles: parseRoleRewards(env('HOURLY_ROLE_REWARDS')),
+    robCooldownMs: Math.max(1, num('ROB_COOLDOWN_MINUTES', 60)) * 60_000,
+    robChance: Math.min(95, Math.max(5, num('ROB_SUCCESS_CHANCE', 45))) / 100,
+    bjMinBet: Math.max(1, num('BLACKJACK_MIN_BET', 10)),
+    bjMaxBet: Math.max(0, num('BLACKJACK_MAX_BET', 0)),
+    ecoAdminRoleIds: ids(process.env.ECONOMY_ADMIN_ROLE_IDS),
+  };
+
+  const HOUR = 3_600_000;
+  const ROB_MIN_WALLET = 200; // robber needs this much (to pay a fine if caught)
+  const ROB_MIN_TARGET = 100; // target needs this much to be worth robbing
+  const GREEN = 0x2ecc71;
+  const RED = 0xed4245;
+  const YELLOW = 0xf1c40f;
+
+  /* ---------------- data ---------------- */
+
+  const eco = () => (state.economy ||= { users: {} });
+  const acct = (id) => {
+    const users = eco().users;
+    const a = (users[id] ||= { wallet: gcfg.startingBalance, bank: 0 });
+    a.lastHourly ||= 0;
+    a.lastRob ||= 0;
+    return a;
+  };
+  const money = (n) => `${gcfg.symbol}${Math.floor(Number(n) || 0).toLocaleString('en-US')}`;
+  const counting = () => (state.counting ||= { count: 0, lastUserId: null, high: 0 });
+  const rand = (min, max) => min + Math.random() * (max - min);
+
+  // "500", "1,500", "2k", "1.5m", "half", "all"
+  function parseAmount(raw, max) {
+    const s = String(raw ?? '').trim().toLowerCase().replace(/[,_\s$]/g, '');
+    if (s === 'all' || s === 'max') return max;
+    if (s === 'half') return Math.floor(max / 2);
+    const m = s.match(/^(\d+(?:\.\d+)?)(k|m)?$/);
+    if (!m) return NaN;
+    return Math.floor(Number(m[1]) * (m[2] === 'k' ? 1e3 : m[2] === 'm' ? 1e6 : 1));
+  }
+
+  function hourlyFor(member) {
+    let best = { amount: gcfg.hourlyDefault, roleId: null };
+    for (const r of gcfg.hourlyRoles) {
+      if (member?.roles.cache.has(r.roleId) && r.amount > best.amount) best = r;
+    }
+    return best;
+  }
+
+  const isEcoAdmin = (member) =>
+    member?.permissions.has(PermissionFlagsBits.Administrator) ||
+    gcfg.ecoAdminRoleIds.some((id) => member.roles.cache.has(id));
+
+  /* ---------------- UI ---------------- */
+
+  function gcard(title, body, color = cfg.color) {
+    return new ContainerBuilder()
+      .setAccentColor(color)
+      .addTextDisplayComponents(text(`## ${title}\n${body}`))
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(footerLine(Date.now()));
+  }
+  const send = (i, title, body, { color = cfg.color, eph = false, ping = [] } = {}) =>
+    i.reply({
+      components: [gcard(title, body, color)],
+      flags: eph ? V2 | EPHEMERAL : V2,
+      allowedMentions: { parse: [], users: ping },
+    });
+  const fail = (i, body) => send(i, 'Not Possible', `> ${body}`, { color: RED, eph: true });
+
+  /* ---------------- slash commands ---------------- */
+
+  const amountOpt = (o, desc = 'Amount (e.g. 500, 2k, half, all)') =>
+    o.setName('amount').setDescription(desc).setRequired(true).setMaxLength(20);
+
+  commands.push(
+    new SlashCommandBuilder()
+      .setName('balance')
+      .setDescription('Check your (or someone else\'s) balance')
+      .addUserOption((o) => o.setName('member').setDescription('Member to check'))
+      .toJSON(),
+    new SlashCommandBuilder().setName('hourly').setDescription('Claim your hourly reward').toJSON(),
+    new SlashCommandBuilder()
+      .setName('deposit')
+      .setDescription('Move money from your wallet into your bank (the bank cannot be robbed)')
+      .addStringOption((o) => amountOpt(o))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('withdraw')
+      .setDescription('Move money from your bank into your wallet')
+      .addStringOption((o) => amountOpt(o))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('pay')
+      .setDescription('Give money to another member')
+      .addUserOption((o) => o.setName('member').setDescription('Who to pay').setRequired(true))
+      .addStringOption((o) => amountOpt(o))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('rob')
+      .setDescription('Try to rob someone\'s wallet')
+      .addUserOption((o) => o.setName('member').setDescription('Who to rob').setRequired(true))
+      .toJSON(),
+    new SlashCommandBuilder().setName('leaderboard').setDescription('The richest members').toJSON(),
+    new SlashCommandBuilder()
+      .setName('economy')
+      .setDescription('Manage member balances (admins only)')
+      .addSubcommand((s) =>
+        s
+          .setName('add')
+          .setDescription('Add money to a member')
+          .addUserOption((o) => o.setName('member').setDescription('Member').setRequired(true))
+          .addIntegerOption((o) => o.setName('amount').setDescription('Amount').setRequired(true).setMinValue(1))
+          .addStringOption((o) =>
+            o.setName('where').setDescription('Wallet or bank (default: wallet)').addChoices(
+              { name: 'Wallet', value: 'wallet' },
+              { name: 'Bank', value: 'bank' },
+            ),
+          ),
+      )
+      .addSubcommand((s) =>
+        s
+          .setName('remove')
+          .setDescription('Remove money from a member')
+          .addUserOption((o) => o.setName('member').setDescription('Member').setRequired(true))
+          .addIntegerOption((o) => o.setName('amount').setDescription('Amount').setRequired(true).setMinValue(1))
+          .addStringOption((o) =>
+            o.setName('where').setDescription('Wallet or bank (default: wallet)').addChoices(
+              { name: 'Wallet', value: 'wallet' },
+              { name: 'Bank', value: 'bank' },
+            ),
+          ),
+      )
+      .addSubcommand((s) =>
+        s
+          .setName('set')
+          .setDescription('Set a member\'s balance to an exact amount')
+          .addUserOption((o) => o.setName('member').setDescription('Member').setRequired(true))
+          .addIntegerOption((o) => o.setName('amount').setDescription('Amount').setRequired(true).setMinValue(0))
+          .addStringOption((o) =>
+            o.setName('where').setDescription('Wallet or bank (default: wallet)').addChoices(
+              { name: 'Wallet', value: 'wallet' },
+              { name: 'Bank', value: 'bank' },
+            ),
+          ),
+      )
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('blackjack')
+      .setDescription('Play blackjack for money')
+      .addStringOption((o) => o.setName('bet').setDescription('Your bet (e.g. 100, 1k, half, all)').setRequired(true).setMaxLength(20))
+      .toJSON(),
+    new SlashCommandBuilder()
+      .setName('rps')
+      .setDescription('Challenge someone to Rock Paper Scissors')
+      .addUserOption((o) => o.setName('opponent').setDescription('Who to challenge').setRequired(true))
+      .addStringOption((o) => o.setName('bet').setDescription('Optional bet (e.g. 100, 1k)').setMaxLength(20))
+      .toJSON(),
+  );
+
+  /* ---------------- currency commands ---------------- */
+
+  async function handleBalance(i) {
+    const user = i.options.getUser('member') || i.user;
+    if (user.bot) return fail(i, 'Bots do not have a balance.');
+    const a = acct(user.id);
+    const lines = [
+      `> **Wallet:** ${money(a.wallet)}`,
+      `> **Bank:** ${money(a.bank)}`,
+      `> **Net Worth:** ${money(a.wallet + a.bank)}`,
+    ];
+    if (user.id === i.user.id) {
+      const next = a.lastHourly + HOUR;
+      lines.push(`> **Hourly Reward:** ${Date.now() >= next ? 'Ready to claim' : `ready <t:${unix(next)}:R>`}`);
+    }
+    return send(i, `${clean(user.username, 32)}'s Balance`, lines.join('\n'));
+  }
+
+  async function handleHourly(i) {
+    const a = acct(i.user.id);
+    const next = a.lastHourly + HOUR;
+    if (Date.now() < next) return fail(i, `You already claimed your hourly reward. You can claim again <t:${unix(next)}:R>.`);
+    const r = hourlyFor(i.member);
+    if (!r.amount) return fail(i, 'Your roles do not have an hourly reward.');
+    a.wallet += r.amount;
+    a.lastHourly = Date.now();
+    save();
+    return send(
+      i,
+      'Hourly Reward Claimed',
+      `> You received **${money(r.amount)}**${r.roleId ? ` for having <@&${r.roleId}>` : ''}.\n` +
+        `> **Wallet:** ${money(a.wallet)}\n` +
+        `> Next claim <t:${unix(a.lastHourly + HOUR)}:R>.`,
+      { color: GREEN },
+    );
+  }
+
+  async function handleMove(i, toBank) {
+    const a = acct(i.user.id);
+    const from = toBank ? 'wallet' : 'bank';
+    const amt = parseAmount(i.options.getString('amount', true), a[from]);
+    if (!Number.isFinite(amt) || amt <= 0) return fail(i, 'Enter a valid amount, for example `500`, `2k`, `half` or `all`.');
+    if (amt > a[from]) return fail(i, `You only have **${money(a[from])}** in your ${from}.`);
+    a[from] -= amt;
+    a[toBank ? 'bank' : 'wallet'] += amt;
+    save();
+    return send(
+      i,
+      toBank ? 'Deposit Complete' : 'Withdrawal Complete',
+      `> You ${toBank ? 'deposited' : 'withdrew'} **${money(amt)}**.\n> **Wallet:** ${money(a.wallet)}\n> **Bank:** ${money(a.bank)}`,
+      { color: GREEN },
+    );
+  }
+
+  async function handlePay(i) {
+    const target = i.options.getUser('member', true);
+    if (target.bot || target.id === i.user.id) return fail(i, 'You cannot pay that user.');
+    const a = acct(i.user.id);
+    const amt = parseAmount(i.options.getString('amount', true), a.wallet);
+    if (!Number.isFinite(amt) || amt <= 0) return fail(i, 'Enter a valid amount, for example `500` or `2k`.');
+    if (amt > a.wallet) return fail(i, `You only have **${money(a.wallet)}** in your wallet.`);
+    const t = acct(target.id);
+    a.wallet -= amt;
+    t.wallet += amt;
+    save();
+    return send(i, 'Payment Sent', `> <@${i.user.id}> paid <@${target.id}> **${money(amt)}**.`, {
+      color: GREEN,
+      ping: [target.id],
+    });
+  }
+
+  async function handleRob(i) {
+    const target = i.options.getUser('member', true);
+    if (target.bot || target.id === i.user.id) return fail(i, 'You cannot rob that user.');
+    const a = acct(i.user.id);
+    const t = acct(target.id);
+    const next = a.lastRob + gcfg.robCooldownMs;
+    if (Date.now() < next) return fail(i, `You need to lay low for a while. You can rob again <t:${unix(next)}:R>.`);
+    if (a.wallet < ROB_MIN_WALLET) return fail(i, `You need at least **${money(ROB_MIN_WALLET)}** in your wallet to attempt a robbery.`);
+    if (t.wallet < ROB_MIN_TARGET) return fail(i, `<@${target.id}> does not have enough in their wallet to be worth robbing.`);
+
+    a.lastRob = Date.now();
+    if (Math.random() < gcfg.robChance) {
+      const stolen = Math.max(1, Math.floor(t.wallet * rand(0.1, 0.35)));
+      t.wallet -= stolen;
+      a.wallet += stolen;
+      save();
+      return send(i, 'Robbery Successful', `> <@${i.user.id}> robbed <@${target.id}> and got away with **${money(stolen)}**!`, {
+        color: GREEN,
+        ping: [target.id],
+      });
+    }
+    const fine = Math.max(1, Math.floor(a.wallet * rand(0.1, 0.25)));
+    a.wallet -= fine;
+    t.wallet += fine;
+    save();
+    return send(
+      i,
+      'Robbery Failed',
+      `> <@${i.user.id}> was caught trying to rob <@${target.id}> and had to pay them **${money(fine)}**.`,
+      { color: RED, ping: [target.id] },
+    );
+  }
+
+  async function handleLeaderboard(i) {
+    const rows = Object.entries(eco().users)
+      .map(([id, a]) => ({ id, total: (a.wallet || 0) + (a.bank || 0) }))
+      .filter((r) => r.total > 0)
+      .sort((x, y) => y.total - x.total);
+    const top = rows.slice(0, 10);
+    const body = top.length
+      ? top.map((r, n) => `> **${n + 1}.** <@${r.id}> · ${money(r.total)}`).join('\n')
+      : '> Nobody has any money yet. Use `/hourly` to get started.';
+    const mine = rows.findIndex((r) => r.id === i.user.id);
+    return send(i, 'Richest Members', `${body}${mine >= 0 ? `\n\n-# Your rank: #${mine + 1}` : ''}`);
+  }
+
+  async function handleEconomy(i) {
+    if (!isEcoAdmin(i.member)) return fail(i, 'Only administrators can manage balances.');
+    const sub = i.options.getSubcommand();
+    const target = i.options.getUser('member', true);
+    if (target.bot) return fail(i, 'Bots do not have a balance.');
+    const amt = i.options.getInteger('amount', true);
+    const where = i.options.getString('where') || 'wallet';
+    const t = acct(target.id);
+    const before = t[where];
+    if (sub === 'add') t[where] += amt;
+    else if (sub === 'remove') t[where] = Math.max(0, t[where] - amt);
+    else t[where] = amt;
+    save();
+    console.log(`[economy] ${i.user.tag} ${sub} ${amt} ${where} for ${target.id} (${before} -> ${t[where]})`);
+    ctx.logEvent?.(
+      'Balance Changed',
+      [
+        `> **Member:** <@${target.id}>`,
+        `> **By:** <@${i.user.id}>`,
+        `> **${where === 'bank' ? 'Bank' : 'Wallet'}:** ${money(before)} → ${money(t[where])}`,
+      ],
+      cfg.color,
+    );
+    return send(
+      i,
+      'Balance Updated',
+      `> <@${target.id}>'s ${where} changed from **${money(before)}** to **${money(t[where])}**.`,
+      { color: GREEN, eph: true },
+    );
+  }
+
+  /* ---------------- counting ---------------- */
+
+  client.on('messageCreate', async (m) => {
+    try {
+      if (!gcfg.countingChannelId || m.channelId !== gcfg.countingChannelId || m.author.bot || !m.guild) return;
+      const raw = m.content.trim();
+      if (!/^\d+$/.test(raw)) return; // normal chat is ignored
+      const n = Number(raw);
+      const c = counting();
+
+      let reason = null;
+      if (m.author.id === c.lastUserId) reason = `<@${m.author.id}> counted twice in a row`;
+      else if (n !== c.count + 1) reason = `<@${m.author.id}> said **${n}**, but the next number was **${c.count + 1}**`;
+
+      if (reason) {
+        const reached = c.count;
+        c.count = 0;
+        c.lastUserId = null;
+        save();
+        m.react('❌').catch(() => {});
+        return m.channel.send({
+          components: [
+            note(
+              'Count Ruined',
+              `${reason}. The count reached **${reached}**.\n> Start again from **1**. Highest count: **${c.high}**.`,
+              RED,
+            ),
+          ],
+          flags: V2,
+          allowedMentions: { parse: [] },
+        });
+      }
+
+      c.count = n;
+      c.lastUserId = m.author.id;
+      if (n > c.high) c.high = n;
+      save();
+      m.react('✅').catch(() => {});
+    } catch (err) {
+      console.error('[counting]', err.message);
+    }
+  });
+
+  /* ---------------- blackjack ---------------- */
+
+  const SUITS = ['♠', '♥', '♦', '♣'];
+  const RANKS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+  const bjGames = new Map(); // userId -> game
+
+  function newDeck() {
+    const d = [];
+    for (const s of SUITS) for (const r of RANKS) d.push({ r, s });
+    for (let k = d.length - 1; k > 0; k--) {
+      const j = Math.floor(Math.random() * (k + 1));
+      [d[k], d[j]] = [d[j], d[k]];
+    }
+    return d;
+  }
+  function handValue(hand) {
+    let total = 0;
+    let aces = 0;
+    for (const c of hand) {
+      if (c.r === 'A') {
+        total += 11;
+        aces++;
+      } else if (['J', 'Q', 'K'].includes(c.r)) total += 10;
+      else total += Number(c.r);
+    }
+    while (total > 21 && aces) {
+      total -= 10;
+      aces--;
+    }
+    return total;
+  }
+  const showHand = (hand) => hand.map((c) => `\`${c.r}${c.s}\``).join(' ');
+
+  function bjCard(g, result) {
+    const done = Boolean(result);
+    const body = [
+      `-# <@${g.userId}>'s game`,
+      `> **Bet:** ${money(g.bet)}`,
+      '',
+      `**Your Hand (${handValue(g.player)})**`,
+      showHand(g.player),
+      '',
+      `**Dealer's Hand${done ? ` (${handValue(g.dealer)})` : ''}**`,
+      done ? showHand(g.dealer) : `${showHand([g.dealer[0]])} \`??\``,
+    ].join('\n');
+
+    const c = new ContainerBuilder().setAccentColor(result?.color ?? cfg.color).addTextDisplayComponents(text(`## Blackjack\n${body}`));
+    if (result) c.addSeparatorComponents(divider()).addTextDisplayComponents(text(`### ${result.title}\n> ${result.text}`));
+    const canDouble = !done && g.player.length === 2 && acct(g.userId).wallet >= g.bet;
+    c.addSeparatorComponents(divider()).addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`bj_hit_${g.userId}`).setLabel('Hit').setStyle(ButtonStyle.Primary).setDisabled(done),
+        new ButtonBuilder().setCustomId(`bj_stand_${g.userId}`).setLabel('Stand').setStyle(ButtonStyle.Secondary).setDisabled(done),
+        new ButtonBuilder().setCustomId(`bj_double_${g.userId}`).setLabel('Double Down').setStyle(ButtonStyle.Success).setDisabled(!canDouble),
+      ),
+    );
+    c.addTextDisplayComponents(footerLine(Date.now()));
+    return [c];
+  }
+
+  function bjFinish(g, outcome, why) {
+    clearTimeout(g.timer);
+    if (bjGames.get(g.userId) === g) bjGames.delete(g.userId);
+    const a = acct(g.userId);
+    const payout =
+      outcome === 'blackjack' ? g.bet + Math.floor(g.bet * 1.5) : outcome === 'win' ? g.bet * 2 : outcome === 'push' ? g.bet : 0;
+    a.wallet += payout;
+    save();
+    const net = payout - g.bet;
+    const titles = { win: 'You Win', blackjack: 'Blackjack!', lose: 'You Lose', push: 'Push' };
+    const colors = { win: GREEN, blackjack: GREEN, lose: RED, push: YELLOW };
+    const money1 = net > 0 ? `You won **${money(net)}**.` : net < 0 ? `You lost **${money(g.bet)}**.` : 'Your bet was returned.';
+    return { title: titles[outcome], color: colors[outcome], text: `${why} ${money1}\n> **Wallet:** ${money(a.wallet)}` };
+  }
+
+  function bjSettle(g, prefix = '') {
+    const p = handValue(g.player);
+    if (p > 21) return bjFinish(g, 'lose', `${prefix}Bust! You went over 21.`);
+    while (handValue(g.dealer) < 17) g.dealer.push(g.deck.pop());
+    const d = handValue(g.dealer);
+    if (d > 21) return bjFinish(g, 'win', `${prefix}The dealer busted with ${d}.`);
+    if (p > d) return bjFinish(g, 'win', `${prefix}${p} beats the dealer's ${d}.`);
+    if (p < d) return bjFinish(g, 'lose', `${prefix}The dealer's ${d} beats your ${p}.`);
+    return bjFinish(g, 'push', `${prefix}You both have ${p}.`);
+  }
+
+  function bjArm(g) {
+    clearTimeout(g.timer);
+    g.timer = setTimeout(async () => {
+      if (bjGames.get(g.userId) !== g) return;
+      const result = bjSettle(g, 'You took too long, so you stood automatically. ');
+      try {
+        const ch = await client.channels.fetch(g.channelId);
+        const msg = await ch.messages.fetch(g.messageId);
+        await msg.edit({ components: bjCard(g, result), flags: V2, allowedMentions: { parse: [] } });
+      } catch (err) {
+        console.error('[blackjack timeout]', err.message);
+      }
+    }, 120_000);
+  }
+
+  async function handleBlackjack(i) {
+    if (gcfg.blackjackChannelId && i.channelId !== gcfg.blackjackChannelId) {
+      return fail(i, `Blackjack can only be played in <#${gcfg.blackjackChannelId}>.`);
+    }
+    if (bjGames.has(i.user.id)) return fail(i, 'You already have a blackjack game running. Finish it first.');
+    const a = acct(i.user.id);
+    const bet = parseAmount(i.options.getString('bet', true), a.wallet);
+    if (!Number.isFinite(bet) || bet <= 0) return fail(i, 'Enter a valid bet, for example `100`, `1k`, `half` or `all`.');
+    if (bet < gcfg.bjMinBet) return fail(i, `The minimum bet is **${money(gcfg.bjMinBet)}**.`);
+    if (gcfg.bjMaxBet && bet > gcfg.bjMaxBet) return fail(i, `The maximum bet is **${money(gcfg.bjMaxBet)}**.`);
+    if (bet > a.wallet) return fail(i, `You only have **${money(a.wallet)}** in your wallet.`);
+
+    a.wallet -= bet;
+    save();
+    const g = { userId: i.user.id, bet, deck: newDeck(), player: [], dealer: [], channelId: i.channelId, messageId: null, timer: null };
+    g.player.push(g.deck.pop());
+    g.dealer.push(g.deck.pop());
+    g.player.push(g.deck.pop());
+    g.dealer.push(g.deck.pop());
+
+    let result = null;
+    const pBJ = handValue(g.player) === 21;
+    const dBJ = handValue(g.dealer) === 21;
+    if (pBJ && dBJ) result = bjFinish(g, 'push', 'You and the dealer both have blackjack.');
+    else if (pBJ) result = bjFinish(g, 'blackjack', 'Natural blackjack!');
+    else if (dBJ) result = bjFinish(g, 'lose', 'The dealer has blackjack.');
+    else {
+      bjGames.set(i.user.id, g);
+      bjArm(g);
+    }
+
+    await i.reply({ components: bjCard(g, result), flags: V2, allowedMentions: { parse: [] } });
+    if (!result) g.messageId = (await i.fetchReply()).id;
+  }
+
+  async function handleBlackjackButton(i) {
+    const [, action, uid] = i.customId.split('_');
+    if (i.user.id !== uid) return fail(i, 'This is not your game. Start your own with `/blackjack`.');
+    const g = bjGames.get(uid);
+    if (!g || (g.messageId && g.messageId !== i.message.id)) return fail(i, 'This game has already ended.');
+
+    let result = null;
+    if (action === 'hit') {
+      g.player.push(g.deck.pop());
+      const v = handValue(g.player);
+      if (v > 21) result = bjFinish(g, 'lose', 'Bust! You went over 21.');
+      else if (v === 21) result = bjSettle(g);
+      else bjArm(g);
+    } else if (action === 'stand') {
+      result = bjSettle(g);
+    } else if (action === 'double') {
+      const a = acct(uid);
+      if (g.player.length !== 2) return fail(i, 'You can only double down on your first two cards.');
+      if (a.wallet < g.bet) return fail(i, `You need **${money(g.bet)}** in your wallet to double down.`);
+      a.wallet -= g.bet;
+      g.bet *= 2;
+      save();
+      g.player.push(g.deck.pop());
+      result = bjSettle(g);
+    }
+    return i.update({ components: bjCard(g, result), flags: V2, allowedMentions: { parse: [] } });
+  }
+
+  /* ---------------- rock paper scissors ---------------- */
+
+  const MOVES = { rock: 'Rock', paper: 'Paper', scissors: 'Scissors' };
+  const BEATS = { rock: 'scissors', paper: 'rock', scissors: 'paper' };
+  const rpsGames = new Map(); // gameId -> game
+
+  function rpsCard(g, result) {
+    const betLine = `> **Bet:** ${g.bet ? money(g.bet) : 'None (friendly game)'}`;
+    const c = new ContainerBuilder().setAccentColor(result?.color ?? cfg.color);
+    let rows = null;
+
+    if (result) {
+      c.addTextDisplayComponents(text(`## Rock Paper Scissors\n${betLine}\n${result.text}`));
+    } else if (g.stage === 'invite') {
+      c.addTextDisplayComponents(
+        text(
+          `## Rock Paper Scissors\n> <@${g.a}> has challenged <@${g.b}>!\n${betLine}\n` +
+            `> <@${g.b}>, do you accept? This challenge expires <t:${unix(g.expires)}:R>.`,
+        ),
+      );
+      rows = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`rps_accept_${g.id}`).setLabel('Accept').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`rps_decline_${g.id}`).setLabel('Decline').setStyle(ButtonStyle.Danger),
+      );
+    } else {
+      const status = (uid) => (g.picks[uid] ? 'Ready' : 'Choosing...');
+      c.addTextDisplayComponents(
+        text(
+          `## Rock Paper Scissors\n${betLine}\n> <@${g.a}>: ${status(g.a)}\n> <@${g.b}>: ${status(g.b)}\n` +
+            `> Both players, pick your move below. Time runs out <t:${unix(g.expires)}:R>.`,
+        ),
+      );
+      rows = new ActionRowBuilder().addComponents(
+        ...Object.entries(MOVES).map(([key, label]) =>
+          new ButtonBuilder().setCustomId(`rps_pick_${g.id}_${key}`).setLabel(label).setStyle(ButtonStyle.Secondary),
+        ),
+      );
+    }
+    if (rows) c.addSeparatorComponents(divider()).addActionRowComponents(rows);
+    c.addSeparatorComponents(divider()).addTextDisplayComponents(footerLine(Date.now()));
+    return [c];
+  }
+
+  function rpsEnd(g, result) {
+    clearTimeout(g.timer);
+    rpsGames.delete(g.id);
+    return result;
+  }
+
+  function rpsArm(g, ms) {
+    clearTimeout(g.timer);
+    g.expires = Date.now() + ms;
+    g.timer = setTimeout(async () => {
+      if (rpsGames.get(g.id) !== g) return;
+      let result;
+      if (g.stage === 'invite') {
+        result = { color: 0x2b2d31, text: `> <@${g.b}> did not respond, so the challenge expired.` };
+      } else {
+        if (g.bet) {
+          acct(g.a).wallet += g.bet;
+          acct(g.b).wallet += g.bet;
+          save();
+        }
+        const slow = [g.a, g.b].filter((u) => !g.picks[u]).map((u) => `<@${u}>`).join(' and ');
+        result = { color: 0x2b2d31, text: `> ${slow} did not pick in time, so the game was cancelled.${g.bet ? ' Both bets were returned.' : ''}` };
+      }
+      rpsEnd(g, result);
+      try {
+        const ch = await client.channels.fetch(g.channelId);
+        const msg = await ch.messages.fetch(g.messageId);
+        await msg.edit({ components: rpsCard(g, result), flags: V2, allowedMentions: { parse: [] } });
+      } catch (err) {
+        console.error('[rps timeout]', err.message);
+      }
+    }, ms);
+  }
+
+  async function handleRps(i) {
+    const opp = i.options.getUser('opponent', true);
+    if (opp.bot || opp.id === i.user.id) return fail(i, 'Pick a real member to challenge.');
+    let bet = 0;
+    const raw = i.options.getString('bet');
+    if (raw) {
+      const a = acct(i.user.id);
+      bet = parseAmount(raw, a.wallet);
+      if (!Number.isFinite(bet) || bet <= 0) return fail(i, 'Enter a valid bet, for example `100` or `1k`.');
+      if (bet > a.wallet) return fail(i, `You only have **${money(a.wallet)}** in your wallet.`);
+      if (acct(opp.id).wallet < bet) return fail(i, `<@${opp.id}> does not have **${money(bet)}** in their wallet.`);
+    }
+    const g = { id: randomBytes(4).toString('hex'), a: i.user.id, b: opp.id, bet, picks: {}, stage: 'invite', channelId: i.channelId, messageId: null };
+    rpsGames.set(g.id, g);
+    rpsArm(g, 60_000);
+    await i.reply({ components: rpsCard(g), flags: V2, allowedMentions: { parse: [], users: [opp.id] } });
+    g.messageId = (await i.fetchReply()).id;
+  }
+
+  async function handleRpsButton(i) {
+    const [, action, gid, move] = i.customId.split('_');
+    const g = rpsGames.get(gid);
+    if (!g) return fail(i, 'This game has already ended.');
+
+    if (action === 'accept' || action === 'decline') {
+      if (g.stage !== 'invite') return fail(i, 'This challenge was already answered.');
+      if (action === 'decline') {
+        if (i.user.id !== g.b && i.user.id !== g.a) return fail(i, 'This challenge is not for you.');
+        const result = rpsEnd(g, {
+          color: 0x2b2d31,
+          text: i.user.id === g.a ? `> <@${g.a}> cancelled the challenge.` : `> <@${g.b}> declined the challenge.`,
+        });
+        return i.update({ components: rpsCard(g, result), flags: V2, allowedMentions: { parse: [] } });
+      }
+      if (i.user.id !== g.b) return fail(i, 'Only the challenged member can accept.');
+      if (g.bet) {
+        if (acct(g.a).wallet < g.bet) return fail(i, `<@${g.a}> no longer has **${money(g.bet)}** in their wallet.`);
+        if (acct(g.b).wallet < g.bet) return fail(i, `You need **${money(g.bet)}** in your wallet to accept.`);
+        acct(g.a).wallet -= g.bet;
+        acct(g.b).wallet -= g.bet;
+        save();
+      }
+      g.stage = 'playing';
+      rpsArm(g, 60_000);
+      return i.update({ components: rpsCard(g), flags: V2, allowedMentions: { parse: [] } });
+    }
+
+    if (action === 'pick') {
+      if (g.stage !== 'playing') return fail(i, 'The game has not started yet.');
+      if (i.user.id !== g.a && i.user.id !== g.b) return fail(i, 'You are not in this game.');
+      if (g.picks[i.user.id]) return fail(i, 'You already picked your move.');
+      if (!MOVES[move]) return fail(i, 'Unknown move.');
+      g.picks[i.user.id] = move;
+
+      if (!g.picks[g.a] || !g.picks[g.b]) {
+        await i.update({ components: rpsCard(g), flags: V2, allowedMentions: { parse: [] } });
+        return i.followUp({ content: `You picked **${MOVES[move]}**.`, flags: EPHEMERAL });
+      }
+
+      const pa = g.picks[g.a];
+      const pb = g.picks[g.b];
+      const lines = [`> <@${g.a}> picked **${MOVES[pa]}**`, `> <@${g.b}> picked **${MOVES[pb]}**`];
+      let color = YELLOW;
+      if (pa === pb) {
+        lines.push(`> **It's a tie!**${g.bet ? ' Both bets were returned.' : ''}`);
+        if (g.bet) {
+          acct(g.a).wallet += g.bet;
+          acct(g.b).wallet += g.bet;
+        }
+      } else {
+        const winner = BEATS[pa] === pb ? g.a : g.b;
+        color = GREEN;
+        lines.push(`> **<@${winner}> wins!**${g.bet ? ` They take the pot of **${money(g.bet * 2)}**.` : ''}`);
+        if (g.bet) acct(winner).wallet += g.bet * 2;
+      }
+      save();
+      const result = rpsEnd(g, { color, text: lines.join('\n') });
+      return i.update({ components: rpsCard(g, result), flags: V2, allowedMentions: { parse: [] } });
+    }
+  }
+
+  /* ---------------- router ---------------- */
+
+  const HANDLERS = {
+    balance: handleBalance,
+    hourly: handleHourly,
+    deposit: (i) => handleMove(i, true),
+    withdraw: (i) => handleMove(i, false),
+    pay: handlePay,
+    rob: handleRob,
+    leaderboard: handleLeaderboard,
+    economy: handleEconomy,
+    blackjack: handleBlackjack,
+    rps: handleRps,
+  };
+
+  client.on('interactionCreate', async (i) => {
+    try {
+      if (i.isChatInputCommand() && HANDLERS[i.commandName]) return await HANDLERS[i.commandName](i);
+      if (i.isButton() && i.customId.startsWith('bj_')) return await handleBlackjackButton(i);
+      if (i.isButton() && i.customId.startsWith('rps_')) return await handleRpsButton(i);
+    } catch (err) {
+      console.error('[games]', err);
+      const payload = { content: 'Something went wrong. Please try again.', flags: EPHEMERAL };
+      if (i.deferred || i.replied) i.followUp(payload).catch(() => {});
+      else if (i.isRepliable()) i.reply(payload).catch(() => {});
+    }
+  });
+
+  console.log(
+    `[games] counting=${gcfg.countingChannelId || 'off'} blackjack=${gcfg.blackjackChannelId || 'any channel'} hourlyRoles=${gcfg.hourlyRoles.length}`,
+  );
+}
+
+/* ================================================================== */
+/* ER:LC AUTOMATION (/erlc-dashboard)                                 */
+/* ================================================================== */
+
+/**
+ * ER:LC AUTOMATION
+ *
+ * /erlc-dashboard (ERLC_DASHBOARD_ROLE_IDS or Administrator) opens a private dashboard where you can:
+ *   - set commands that run every X minutes, ONLY while players are in the server (e.g. ":m Join our Discord!")
+ *   - set a private message sent to every player who joins (":pm <player> <text>", use {player} for their name)
+ *   - turn the automation on / off, or run the timed commands right now
+ * Settings are saved in data/state.json.
+ *
+ * .env:
+ *   ERLC_DASHBOARD_ROLE_IDS=id,id      who can open the dashboard (Administrator always can)
+ *   ERLC_COMMAND_GAP_SECONDS=5         wait between commands so ER:LC does not rate limit us
+ */
+function setupErlcAuto(ctx) {
+  const dashRoleIds = [...new Set(env('ERLC_DASHBOARD_ROLE_IDS').match(/\d{17,20}/g) || [])];
+  const gapMs = Math.max(2, Number(env('ERLC_COMMAND_GAP_SECONDS')) || 5) * 1000;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const auto = () => {
+    const a = (state.erlcAuto ||= {});
+    a.enabled ??= false;
+    a.intervalMinutes ??= 5;
+    a.commands ||= [];
+    a.joinPm ??= '';
+    a.lastRun ??= 0;
+    return a;
+  };
+  const canUse = (member) =>
+    member?.permissions.has(PermissionFlagsBits.Administrator) || dashRoleIds.some((id) => member.roles.cache.has(id));
+
+  /* ---------------- command queue (spaced out to avoid rate limits) ---------------- */
+
+  const queue = [];
+  let pumping = false;
+  function runCmd(command) {
+    return new Promise((resolve) => {
+      queue.push({ command, resolve });
+      pump();
+    });
+  }
+  async function pump() {
+    if (pumping) return;
+    pumping = true;
+    while (queue.length) {
+      const { command, resolve } = queue.shift();
+      let ok = false;
+      for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+        try {
+          await erlcCommand(command);
+          ok = true;
+        } catch (err) {
+          if (err.status === 429 || err.code === 4001) {
+            await sleep(10_000);
+          } else {
+            console.error(`[erlc auto] "${command}" failed: ${err.message}`);
+            break;
+          }
+        }
+      }
+      resolve(ok);
+      await sleep(gapMs);
+    }
+    pumping = false;
+  }
+
+  async function serverInfo() {
+    try {
+      const full = await getFull(30_000);
+      return { ok: true, players: full.players.length };
+    } catch (err) {
+      if (err.status === 422 || err.code === 3002) return { ok: true, players: 0 };
+      return { ok: false };
+    }
+  }
+
+  /* ---------------- dashboard ---------------- */
+
+  function buildDash(info, notice) {
+    const a = auto();
+    const server = !info
+      ? 'Unknown'
+      : !info.ok
+        ? 'Unreachable (check the ER:LC key)'
+        : info.players
+          ? `Active (${info.players} in game)`
+          : 'Empty (timed commands are paused)';
+    const cmds = a.commands.length ? `\`\`\`\n${a.commands.join('\n')}\n\`\`\`` : '> *No timed commands set.*';
+
+    const c = shell(a.enabled ? 0x2ecc71 : cfg.color, '')
+      .addTextDisplayComponents(
+        text(
+          '## ER:LC Automation Dashboard\n' +
+            `> **Status:** ${a.enabled ? 'Enabled' : 'Disabled'}\n` +
+            `> **Runs Every:** ${a.intervalMinutes} minute${a.intervalMinutes === 1 ? '' : 's'}, only while players are in the server\n` +
+            `> **Server:** ${server}\n` +
+            `> **Last Run:** ${a.lastRun ? `<t:${unix(a.lastRun)}:R>` : 'Never'}`,
+        ),
+      )
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(text(`### Timed Commands\n${cmds}`))
+      .addTextDisplayComponents(
+        text(
+          `### Join Message\n${a.joinPm ? `> \`:pm <player> ${clean(a.joinPm, 300)}\`` : '> *Off*'}\n` +
+            '-# Use {player} in the join message for the player\'s name.',
+        ),
+      );
+    if (notice) c.addSeparatorComponents(divider()).addTextDisplayComponents(text(`-# ${notice}`));
+    c.addSeparatorComponents(divider()).addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId('erlcdash_toggle')
+          .setLabel(a.enabled ? 'Disable' : 'Enable')
+          .setStyle(a.enabled ? ButtonStyle.Danger : ButtonStyle.Success),
+        new ButtonBuilder().setCustomId('erlcdash_edit').setLabel('Edit Settings').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('erlcdash_run').setLabel('Run Now').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId('erlcdash_refresh').setLabel('Refresh').setStyle(ButtonStyle.Secondary),
+      ),
+    );
+    return [c];
+  }
+
+  function buildModal() {
+    const a = auto();
+    const cmds = new TextInputBuilder()
+      .setCustomId('commands')
+      .setLabel('Timed commands (one per line, max 10)')
+      .setStyle(TextInputStyle.Paragraph)
+      .setPlaceholder(':m Join our Discord server!\n:h Server code: LASRPSRN')
+      .setRequired(false)
+      .setMaxLength(2000);
+    if (a.commands.length) cmds.setValue(a.commands.join('\n'));
+
+    const interval = new TextInputBuilder()
+      .setCustomId('interval')
+      .setLabel('Run every how many minutes? (2 to 60)')
+      .setStyle(TextInputStyle.Short)
+      .setRequired(true)
+      .setMaxLength(2)
+      .setValue(String(a.intervalMinutes));
+
+    const pm = new TextInputBuilder()
+      .setCustomId('joinpm')
+      .setLabel('Join message (leave blank to turn off)')
+      .setStyle(TextInputStyle.Paragraph)
+      .setPlaceholder('Welcome {player}! Join our Discord for updates.')
+      .setRequired(false)
+      .setMaxLength(300);
+    if (a.joinPm) pm.setValue(a.joinPm);
+
+    return new ModalBuilder()
+      .setCustomId('erlcdash_modal')
+      .setTitle('ER:LC Automation Settings')
+      .addComponents(
+        new ActionRowBuilder().addComponents(cmds),
+        new ActionRowBuilder().addComponents(interval),
+        new ActionRowBuilder().addComponents(pm),
+      );
+  }
+
+  commands.push(
+    new SlashCommandBuilder()
+      .setName('erlc-dashboard')
+      .setDescription('Open the ER:LC automation dashboard (Foundership only)')
+      .toJSON(),
+  );
+
+  const denied = (i) =>
+    i.reply({ content: 'You do not have permission to use the ER:LC dashboard.', flags: EPHEMERAL });
+
+  client.on('interactionCreate', async (i) => {
+    try {
+      if (i.isChatInputCommand() && i.commandName === 'erlc-dashboard') {
+        if (!canUse(i.member)) return denied(i);
+        await i.deferReply({ flags: EPHEMERAL });
+        return i.editReply({ components: buildDash(await serverInfo()), flags: V2 });
+      }
+
+      if (i.isButton() && i.customId.startsWith('erlcdash_')) {
+        if (!canUse(i.member)) return denied(i);
+        const a = auto();
+        if (i.customId === 'erlcdash_edit') return i.showModal(buildModal());
+
+        await i.deferUpdate();
+        let notice = null;
+        if (i.customId === 'erlcdash_toggle') {
+          a.enabled = !a.enabled;
+          save();
+          notice = a.enabled ? 'Automation enabled.' : 'Automation disabled.';
+          if (a.enabled && !a.commands.length && !a.joinPm) notice += ' Add timed commands or a join message with Edit Settings.';
+          console.log(`[erlc auto] ${i.user.tag} ${a.enabled ? 'enabled' : 'disabled'} automation`);
+        } else if (i.customId === 'erlcdash_run') {
+          if (!a.commands.length) notice = 'There are no timed commands to run.';
+          else {
+            const results = await Promise.all(a.commands.map((c) => runCmd(c)));
+            const okCount = results.filter(Boolean).length;
+            a.lastRun = Date.now();
+            save();
+            notice = `Ran ${okCount} of ${a.commands.length} command${a.commands.length === 1 ? '' : 's'}.${
+              okCount < a.commands.length ? ' Some failed (the server may be empty). Check the bot console.' : ''
+            }`;
+          }
+        }
+        return i.editReply({ components: buildDash(await serverInfo(), notice), flags: V2 });
+      }
+
+      if (i.isModalSubmit() && i.customId === 'erlcdash_modal') {
+        if (!canUse(i.member)) return denied(i);
+        const a = auto();
+        const lines = i.fields
+          .getTextInputValue('commands')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => clean(l.startsWith(':') ? l : `:${l}`, 300))
+          .slice(0, 10);
+        const minutes = parseInt(i.fields.getTextInputValue('interval'), 10);
+        const notes = ['Settings saved.'];
+        if (Number.isFinite(minutes)) a.intervalMinutes = Math.min(60, Math.max(2, minutes));
+        else notes.push('The interval was not a number, so it was not changed.');
+        a.commands = lines;
+        a.joinPm = clean(i.fields.getTextInputValue('joinpm'), 300);
+        save();
+        console.log(`[erlc auto] ${i.user.tag} updated the automation settings`);
+        await i.deferUpdate();
+        return i.editReply({ components: buildDash(await serverInfo(), notes.join(' ')), flags: V2 });
+      }
+    } catch (err) {
+      console.error('[erlc dashboard]', err);
+      const payload = { content: 'Something went wrong. Check the bot console.', flags: EPHEMERAL };
+      if (i.deferred || i.replied) i.followUp(payload).catch(() => {});
+      else if (i.isRepliable()) i.reply(payload).catch(() => {});
+    }
+  });
+
+  /* ---------------- join messages (fed by the in-game log watcher) ---------------- */
+
+  onErlcJoins = (joins) => {
+    const a = auto();
+    if (!a.enabled || !a.joinPm || !joins.length) return;
+    for (const e of joins.slice(0, 20)) {
+      const name = e.player?.name;
+      if (!name || name === 'Unknown') continue;
+      runCmd(`:pm ${name} ${a.joinPm.replace(/\{player\}/gi, name)}`);
+    }
+  };
+
+  /* ---------------- timed commands ---------------- */
+
+  client.once('clientReady', () => {
+    let running = false;
+    setInterval(async () => {
+      const a = auto();
+      if (running || !a.enabled || !a.commands.length) return;
+      if (Date.now() - a.lastRun < a.intervalMinutes * 60_000) return;
+      running = true;
+      try {
+        const info = await serverInfo();
+        if (!info.ok || !info.players) return; // only while the server is active
+        a.lastRun = Date.now();
+        save();
+        for (const c of a.commands) await runCmd(c);
+      } catch (err) {
+        console.error('[erlc auto]', err.message);
+      } finally {
+        running = false;
+      }
+    }, 30_000);
+  });
+
+  console.log(`[erlc auto] dashboard roles=${dashRoleIds.length || 'Administrator only'}`);
+}
+
+/* ================================================================== */
 /* START                                                            */
 /* ================================================================== */
 
@@ -3898,6 +4937,12 @@ setupEmbeds(extraCtx);
 
 // Welcome message, join roles and the verification panel (!sendverify) - see the WELCOME section above
 setupWelcome(extraCtx);
+
+// Currency, counting, blackjack, rock paper scissors - see the GAMES section above
+setupGames(extraCtx);
+
+// ER:LC automation dashboard (/erlc-dashboard) - see the ER:LC AUTOMATION section above
+setupErlcAuto(extraCtx);
 
 client.login(cfg.token).catch((err) => {
   console.error(`\nLogin failed: ${err.message}`);
