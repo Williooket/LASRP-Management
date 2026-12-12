@@ -59,6 +59,8 @@ const cfg = {
   guildId: env('GUILD_ID'),
   // strip any quotes / stray whitespace that sometimes come along when pasting the key
   erlcKey: env('ERLC_SERVER_KEY').replace(/^["']|["']$/g, '').replace(/\s+/g, ''),
+  // optional: Global API key of your ER:LC Public Application (sent as the Authorization header)
+  erlcAppKey: env('ERLC_APP_KEY').replace(/^["']|["']$/g, '').replace(/\s+/g, ''),
   channelId: env('SESSION_CHANNEL_ID'),
   managerRoleIds: env('SESSION_MANAGER_ROLE_IDS')
     .split(',')
@@ -113,6 +115,7 @@ const cfg = {
 console.log(
   `[config] ERLC key loaded: ${cfg.erlcKey.slice(0, 4)}...${cfg.erlcKey.slice(-4)} (length ${cfg.erlcKey.length})`,
 );
+console.log(`[config] ER:LC public application key: ${cfg.erlcAppKey ? 'set' : 'not set'}`);
 
 /* ================================================================== */
 /* STATE (saved to data/state.json so it survives restarts)            */
@@ -147,12 +150,19 @@ function save() {
 /* ================================================================== */
 
 const ERLC_BASE = 'https://api.erlc.gg/v2';
+
+// server-key always; Authorization only when ERLC_APP_KEY is set (Public Application)
+const erlcHeaders = (extra = {}) => ({
+  'server-key': cfg.erlcKey,
+  ...(cfg.erlcAppKey ? { Authorization: cfg.erlcAppKey } : {}),
+  ...extra,
+});
 const ownerCache = new Map();
 
 // GET https://api.erlc.gg/v2/server?<Include flags>
 async function erlcGet(query = '') {
   const res = await fetch(`${ERLC_BASE}/server${query}`, {
-    headers: { 'server-key': cfg.erlcKey },
+    headers: erlcHeaders(),
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) {
@@ -163,7 +173,7 @@ async function erlcGet(query = '') {
     } catch {
       /* not json */
     }
-    const err = new Error(`ER:LC responded ${res.status}${body.code ? ` (code ${body.code})` : ''} ${raw.slice(0, 160)}`);
+    const err = new Error(`ER:LC responded ${res.status}${body.code ? ` (code ${body.code})` : ''} ${raw.slice(0, 400)}`);
     err.status = res.status;
     err.code = body.code;
     throw err;
@@ -175,7 +185,7 @@ async function erlcGet(query = '') {
 async function erlcCommand(command) {
   const res = await fetch(`${ERLC_BASE}/server/command`, {
     method: 'POST',
-    headers: { 'server-key': cfg.erlcKey, 'Content-Type': 'application/json' },
+    headers: erlcHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ command }),
     signal: AbortSignal.timeout(10_000),
   });
@@ -187,7 +197,7 @@ async function erlcCommand(command) {
     } catch {
       /* not json */
     }
-    const err = new Error(`ER:LC responded ${res.status}${body.code ? ` (code ${body.code})` : ''} ${raw.slice(0, 160)}`);
+    const err = new Error(`ER:LC responded ${res.status}${body.code ? ` (code ${body.code})` : ''} ${raw.slice(0, 400)}`);
     err.status = res.status;
     err.code = body.code;
     throw err;
