@@ -6118,6 +6118,80 @@ function setupGiveaways(ctx) {
     }
   });
 
+  /* ---------------- /giveaway-entries ---------------- */
+
+  commands.push(
+    new SlashCommandBuilder()
+      .setName('giveaway-entries')
+      .setDescription('See who entered a giveaway')
+      .addStringOption((o) =>
+        o.setName('giveaway').setDescription('Pick the giveaway').setRequired(true).setAutocomplete(true).setMaxLength(100),
+      )
+      .toJSON(),
+  );
+
+  client.on('interactionCreate', async (i) => {
+    try {
+      // dropdown of giveaways while typing (running ones first)
+      if (i.isAutocomplete() && i.commandName === 'giveaway-entries') {
+        const typed = String(i.options.getFocused() || '').toLowerCase();
+        const choices = [...list()]
+          .sort((a, b) => Number(a.ended) - Number(b.ended) || b.endsAt - a.endsAt)
+          .filter((g) => !typed || g.id.includes(typed) || g.prize.toLowerCase().includes(typed))
+          .slice(0, 25)
+          .map((g) => {
+            const label = `${g.ended ? '[Ended] ' : ''}${g.prize} · ${g.entrants.length} entr${g.entrants.length === 1 ? 'y' : 'ies'} · ${g.id}`;
+            return { name: label.length > 100 ? `${label.slice(0, 97)}...` : label, value: g.id };
+          });
+        return i.respond(choices).catch(() => {});
+      }
+
+      if (!i.isChatInputCommand() || i.commandName !== 'giveaway-entries') return;
+      if (!canHost(i.member)) return i.reply({ content: 'You do not have permission to view giveaway entries.', flags: EPHEMERAL });
+      const g = findGw(i.options.getString('giveaway', true));
+      if (!g) return i.reply({ content: 'No giveaway found. Pick one from the list.', flags: EPHEMERAL });
+
+      const guild = client.guilds.cache.get(cfg.guildId);
+      const lines = g.entrants.map(
+        (id, n) => `${n + 1}. <@${id}>${guild && !guild.members.cache.has(id) ? ' *(left the server)*' : ''}${g.winners.includes(id) ? ' **(winner)**' : ''}`,
+      );
+      const head =
+        `## Giveaway Entries\n### ${clean(g.prize, 200)}\n` +
+        `> **Status:** ${g.ended ? `Ended <t:${unix(g.endedAt || g.endsAt)}:R>` : `Running, ends <t:${unix(g.endsAt)}:R>`}\n` +
+        `> **Entries:** ${g.entrants.length} · **Winners:** ${g.winnersCount}\n` +
+        `> **Giveaway:** [jump to message](https://discord.com/channels/${cfg.guildId}/${g.channelId}/${g.messageId}) · ID \`${g.id}\``;
+
+      // split long lists over several cards (Discord limits text per message)
+      const pages = [];
+      let cur = '';
+      for (const l of lines) {
+        if ((cur + l).length > 3000) {
+          pages.push(cur);
+          cur = '';
+        }
+        cur += `${l}\n`;
+      }
+      if (cur) pages.push(cur);
+      if (!pages.length) pages.push('*Nobody has entered yet.*');
+
+      const card = (body, n) =>
+        shell(cfg.color, '')
+          .addTextDisplayComponents(text(n === 0 ? head : `-# Entries, page ${n + 1} of ${pages.length}`))
+          .addSeparatorComponents(divider())
+          .addTextDisplayComponents(text(body))
+          .addSeparatorComponents(divider())
+          .addTextDisplayComponents(footerLine(Date.now()));
+
+      await i.reply({ components: [card(pages[0], 0)], flags: V2 | EPHEMERAL, allowedMentions: { parse: [] } });
+      for (let n = 1; n < Math.min(pages.length, 10); n++) {
+        await i.followUp({ components: [card(pages[n], n)], flags: V2 | EPHEMERAL, allowedMentions: { parse: [] } });
+      }
+    } catch (err) {
+      console.error('[giveaway entries]', err);
+      if (i.isRepliable() && !i.replied && !i.deferred) i.reply({ content: 'Something went wrong. Check the bot console.', flags: EPHEMERAL }).catch(() => {});
+    }
+  });
+
   // ends giveaways on time (checked every 10 seconds, also catches up after a restart)
   client.once('clientReady', () => {
     let busy = false;
