@@ -840,6 +840,7 @@ const client = new Client({
     GatewayIntentBits.MessageContent, // needed to detect proof (links/attachments) in case threads
     GatewayIntentBits.GuildVoiceStates, // voice join/leave logs
     GatewayIntentBits.GuildModeration, // ban / unban logs
+    GatewayIntentBits.GuildInvites, // invite tracker
   ],
   partials: [Partials.Message], // lets the event log see deleted / edited messages that were sent before the bot started
 });
@@ -5472,6 +5473,12 @@ function setupGames(ctx) {
  * .env:
  *   ERLC_DASHBOARD_ROLE_IDS=id,id      who can open the dashboard (Administrator always can)
  *   ERLC_COMMAND_GAP_SECONDS=5         wait between commands so ER:LC does not rate limit us
+ *   ERLC_AUTO_ENABLED=true             turn the automation on at every start
+ *   ERLC_AUTO_INTERVAL_MINUTES=5       minutes between messages (2-60)
+ *   ERLC_AUTO_COMMANDS=":h Need help? Call !mod|:m Join our Discord!"   timed commands, separated by |.
+ *                                      They are sent ONE at a time, in order: the 1st, then the 2nd after the interval, ...
+ *   ERLC_JOIN_PM="Welcome {player}!"   private message to every player who joins ({player} = their name)
+ *   Any of these that are set win at every restart, so they are never lost.
  */
 function setupErlcAuto(ctx) {
   const dashRoleIds = [...new Set(env('ERLC_DASHBOARD_ROLE_IDS').match(/\d{17,20}/g) || [])];
@@ -5489,6 +5496,26 @@ function setupErlcAuto(ctx) {
   };
   const canUse = (member) =>
     member?.permissions.has(PermissionFlagsBits.Administrator) || dashRoleIds.some((id) => member.roles.cache.has(id));
+
+  // Settings from .env win at every start, so they never get lost. Leave a line out to manage it in the dashboard only.
+  const strip = (v) => String(v || '').trim().replace(/^["']|["']$/g, '');
+  const fromEnv = {
+    enabled: env('ERLC_AUTO_ENABLED') ? env('ERLC_AUTO_ENABLED').toLowerCase() === 'true' : undefined,
+    intervalMinutes: env('ERLC_AUTO_INTERVAL_MINUTES')
+      ? Math.min(60, Math.max(2, parseInt(env('ERLC_AUTO_INTERVAL_MINUTES'), 10) || 5))
+      : undefined,
+    commands: env('ERLC_AUTO_COMMANDS')
+      ? strip(process.env.ERLC_AUTO_COMMANDS)
+          .split('|')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => clean(l.startsWith(':') ? l : `:${l}`, 300))
+          .slice(0, 10)
+      : undefined,
+    joinPm: process.env.ERLC_JOIN_PM !== undefined ? clean(strip(process.env.ERLC_JOIN_PM), 300) : undefined,
+  };
+  const envKeys = Object.keys(fromEnv).filter((k) => fromEnv[k] !== undefined);
+  const envTag = (k) => (envKeys.includes(k) ? ' *(from .env)*' : '');
 
   /* ---------------- command queue (spaced out to avoid rate limits) ---------------- */
 
@@ -5546,27 +5573,35 @@ function setupErlcAuto(ctx) {
         : info.players
           ? `Active (${info.players} in game)`
           : 'Empty (timed commands are paused)';
-    const cmds = a.commands.length ? `\`\`\`\n${a.commands.join('\n')}\n\`\`\`` : '> *No timed commands set.*';
+    const nextIdx = a.commands.length ? (a.nextIndex || 0) % a.commands.length : 0;
+    const cmds = a.commands.length
+      ? `\`\`\`\n${a.commands.map((c, n) => `${n + 1}. ${c}`).join('\n')}\n\`\`\`\n-# Sent one at a time, in order. Next up: #${nextIdx + 1}`
+      : '> *No timed commands set.*';
 
     const c = shell(a.enabled ? 0x2ecc71 : cfg.color, '')
       .addTextDisplayComponents(
         text(
           '## ER:LC Automation Dashboard\n' +
-            `> **Status:** ${a.enabled ? 'Enabled' : 'Disabled'}\n` +
-            `> **Runs Every:** ${a.intervalMinutes} minute${a.intervalMinutes === 1 ? '' : 's'}, only while players are in the server\n` +
+            `> **Status:** ${a.enabled ? 'Enabled' : 'Disabled'}${envTag('enabled')}\n` +
+            `> **Runs Every:** ${a.intervalMinutes} minute${a.intervalMinutes === 1 ? '' : 's'} (one command each time), only while players are in the server${envTag('intervalMinutes')}\n` +
             `> **Server:** ${server}\n` +
             `> **Last Run:** ${a.lastRun ? `<t:${unix(a.lastRun)}:R>` : 'Never'}`,
         ),
       )
       .addSeparatorComponents(divider())
-      .addTextDisplayComponents(text(`### Timed Commands\n${cmds}`))
+      .addTextDisplayComponents(text(`### Timed Commands${envTag('commands')}\n${cmds}`))
       .addTextDisplayComponents(
         text(
-          `### Join Message\n${a.joinPm ? `> \`:pm <player> ${clean(a.joinPm, 300)}\`` : '> *Off*'}\n` +
+          `### Join Message${envTag('joinPm')}\n${a.joinPm ? `> \`:pm <player> ${clean(a.joinPm, 300)}\`` : '> *Off*'}\n` +
             '-# Use {player} in the join message for the player\'s name.',
         ),
       );
     if (notice) c.addSeparatorComponents(divider()).addTextDisplayComponents(text(`-# ${notice}`));
+    if (envKeys.length) {
+      c.addTextDisplayComponents(
+        text('-# Settings marked *(from .env)* are reset to the .env value every time the bot restarts. Change them in .env to keep a change.'),
+      );
+    }
     c.addSeparatorComponents(divider()).addActionRowComponents(
       new ActionRowBuilder().addComponents(
         new ButtonBuilder()
@@ -5585,7 +5620,7 @@ function setupErlcAuto(ctx) {
     const a = auto();
     const cmds = new TextInputBuilder()
       .setCustomId('commands')
-      .setLabel('Timed commands (one per line, max 10)')
+      .setLabel('Timed commands (one per line, sent in turn)')
       .setStyle(TextInputStyle.Paragraph)
       .setPlaceholder(':m Join our Discord server!\n:h Server code: LASRPSRN')
       .setRequired(false)
@@ -5680,6 +5715,7 @@ function setupErlcAuto(ctx) {
         if (Number.isFinite(minutes)) a.intervalMinutes = Math.min(60, Math.max(2, minutes));
         else notes.push('The interval was not a number, so it was not changed.');
         a.commands = lines;
+        a.nextIndex = 0;
         a.joinPm = clean(i.fields.getTextInputValue('joinpm'), 300);
         save();
         console.log(`[erlc auto] ${i.user.tag} updated the automation settings`);
@@ -5709,6 +5745,12 @@ function setupErlcAuto(ctx) {
   /* ---------------- timed commands ---------------- */
 
   client.once('clientReady', () => {
+    if (envKeys.length) {
+      const a = auto();
+      for (const k of envKeys) a[k] = fromEnv[k];
+      save();
+      console.log(`[erlc auto] loaded from .env: ${envKeys.join(', ')}`);
+    }
     let running = false;
     setInterval(async () => {
       const a = auto();
@@ -5718,9 +5760,12 @@ function setupErlcAuto(ctx) {
       try {
         const info = await serverInfo();
         if (!info.ok || !info.players) return; // only while the server is active
+        // one command per run, in order: :h, then :m on the next run, then back to the first
+        const idx = (a.nextIndex || 0) % a.commands.length;
+        a.nextIndex = (idx + 1) % a.commands.length;
         a.lastRun = Date.now();
         save();
-        for (const c of a.commands) await runCmd(c);
+        await runCmd(a.commands[idx]);
       } catch (err) {
         console.error('[erlc auto]', err.message);
       } finally {
@@ -5819,6 +5864,483 @@ function setupDm(ctx) {
 }
 
 /* ================================================================== */
+/* GIVEAWAYS (/giveaway)                                              */
+/* ================================================================== */
+
+/**
+ * /giveaway start prize duration [winners] [channel] [required_role] [description]
+ * /giveaway end id        end a giveaway early and pick the winners now
+ * /giveaway reroll id     pick new winner(s) from the entries
+ * /giveaway list          see running giveaways
+ *
+ * Members press "Enter Giveaway" (press again to leave). Winners are picked automatically when time runs out,
+ * even after a restart. Saved in state.json (keep it on a Railway Volume).
+ *
+ * .env (optional):
+ *   GIVEAWAY_ROLE_IDS=id,id     roles that can run giveaways (management can always)
+ *   GIVEAWAY_BANNER_URL=        banner for giveaway cards (falls back to BANNER_URL)
+ */
+function setupGiveaways(ctx) {
+  const roleIds = [...new Set(env('GIVEAWAY_ROLE_IDS').match(/\d{17,20}/g) || [])];
+  const banner = env('GIVEAWAY_BANNER_URL') || cfg.bannerUrl;
+  const canHost = (m) => Boolean(m) && (isMgmt(m) || roleIds.some((id) => m.roles.cache.has(id)));
+  const list = () => (state.giveaways ||= []);
+  const findGw = (key) => {
+    const k = String(key || '').trim().toLowerCase();
+    return list().find((g) => g.id === k || g.messageId === k);
+  };
+  const quoteText = (s) => String(s).split('\n').map((l) => `> ${l}`).join('\n');
+  const mentions = (ids) => ids.map((id) => `<@${id}>`).join(', ');
+
+  function parseDuration(str) {
+    const m = /^(\d+)\s*(m|h|d|w)$/i.exec(String(str || '').trim());
+    if (!m) return null;
+    return Number(m[1]) * { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 }[m[2].toLowerCase()];
+  }
+
+  function pickWinners(g, count, exclude = []) {
+    const guild = client.guilds.cache.get(cfg.guildId);
+    const pool = g.entrants.filter((id) => !exclude.includes(id) && (!guild || guild.members.cache.has(id)));
+    for (let k = pool.length - 1; k > 0; k--) {
+      const j = Math.floor(Math.random() * (k + 1));
+      [pool[k], pool[j]] = [pool[j], pool[k]];
+    }
+    return pool.slice(0, count);
+  }
+
+  function gwCard(g) {
+    const lines = [`> **Hosted By:** <@${g.hostId}>`, `> **Winners:** ${g.winnersCount}`, `> **Entries:** ${g.entrants.length}`];
+    if (g.requiredRoleId) lines.push(`> **Requirement:** <@&${g.requiredRoleId}>`);
+    if (g.ended) {
+      lines.push(`> **Ended:** <t:${unix(g.endedAt || g.endsAt)}:R>`);
+      lines.push(`> **Winner${g.winners.length === 1 ? '' : 's'}:** ${g.winners.length ? mentions(g.winners) : '*Not enough entries*'}`);
+    } else {
+      lines.push(`> **Ends:** <t:${unix(g.endsAt)}:R> (<t:${unix(g.endsAt)}:f>)`);
+    }
+
+    const c = shell(g.ended ? 0x2b2d31 : cfg.color, banner)
+      .addTextDisplayComponents(
+        text(`## ${g.ended ? 'Giveaway Ended' : 'Giveaway'}\n### ${clean(g.prize, 200)}${g.description ? `\n${quoteText(g.description)}` : ''}`),
+      )
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(text(lines.join('\n')))
+      .addSeparatorComponents(divider())
+      .addActionRowComponents(
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`gw_enter_${g.id}`)
+            .setLabel(g.ended ? 'Giveaway Ended' : 'Enter Giveaway')
+            .setStyle(g.ended ? ButtonStyle.Secondary : ButtonStyle.Success)
+            .setDisabled(Boolean(g.ended)),
+        ),
+      );
+    withFooter(c);
+    c.addTextDisplayComponents(text(`-# Giveaway ID: ${g.id}${g.ended ? '' : ' · Press the button again to leave'}`));
+    return [c];
+  }
+
+  async function refreshGw(g) {
+    try {
+      const ch = await client.channels.fetch(g.channelId);
+      const msg = await ch.messages.fetch(g.messageId);
+      await msg.edit({ components: gwCard(g), flags: V2, allowedMentions: { parse: [] } });
+    } catch (err) {
+      console.error('[giveaway edit]', err.message);
+    }
+  }
+
+  async function announce(g, winners, reroll = false) {
+    try {
+      const ch = await client.channels.fetch(g.channelId);
+      const body = winners.length
+        ? `${reroll ? 'New winner' + (winners.length === 1 ? '' : 's') + ' rerolled! ' : ''}Congratulations ${mentions(winners)}! You won **${clean(g.prize, 200)}**.\n> Please open a ticket to claim your prize.`
+        : `No valid entries for **${clean(g.prize, 200)}**, so there are no winners.`;
+      await ch.send({
+        components: [
+          ...(winners.length ? [text(mentions(winners))] : []),
+          note(reroll ? 'Giveaway Rerolled' : 'Giveaway Winners', body, winners.length ? 0x2ecc71 : 0x2b2d31),
+        ],
+        flags: V2,
+        allowedMentions: { users: winners },
+        reply: { messageReference: g.messageId, failIfNotExists: false },
+      });
+    } catch (err) {
+      console.error('[giveaway announce]', err.message);
+    }
+  }
+
+  async function endGw(g) {
+    if (g.ended) return;
+    g.ended = true;
+    g.endedAt = Date.now();
+    g.winners = pickWinners(g, g.winnersCount);
+    save();
+    await refreshGw(g);
+    await announce(g, g.winners);
+    console.log(`[giveaway] ${g.id} ended. Winners: ${g.winners.join(', ') || 'none'}`);
+  }
+
+  commands.push(
+    new SlashCommandBuilder()
+      .setName('giveaway')
+      .setDescription('Run giveaways')
+      .addSubcommand((s) =>
+        s
+          .setName('start')
+          .setDescription('Start a giveaway')
+          .addStringOption((o) => o.setName('prize').setDescription('What are you giving away?').setRequired(true).setMaxLength(200))
+          .addStringOption((o) => o.setName('duration').setDescription('How long, e.g. 30m, 12h, 3d, 1w').setRequired(true).setMaxLength(10))
+          .addIntegerOption((o) => o.setName('winners').setDescription('Number of winners (default 1)').setMinValue(1).setMaxValue(20))
+          .addChannelOption((o) =>
+            o
+              .setName('channel')
+              .setDescription('Where to post it (default: this channel)')
+              .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
+          )
+          .addRoleOption((o) => o.setName('required_role').setDescription('Only members with this role can enter'))
+          .addStringOption((o) => o.setName('description').setDescription('Extra details (use \\n for a new line)').setMaxLength(500)),
+      )
+      .addSubcommand((s) =>
+        s
+          .setName('end')
+          .setDescription('End a giveaway now and pick the winners')
+          .addStringOption((o) => o.setName('id').setDescription('Giveaway ID (shown on the giveaway)').setRequired(true).setMaxLength(25)),
+      )
+      .addSubcommand((s) =>
+        s
+          .setName('reroll')
+          .setDescription('Pick new winner(s) for an ended giveaway')
+          .addStringOption((o) => o.setName('id').setDescription('Giveaway ID').setRequired(true).setMaxLength(25))
+          .addIntegerOption((o) => o.setName('winners').setDescription('How many new winners (default 1)').setMinValue(1).setMaxValue(20)),
+      )
+      .addSubcommand((s) => s.setName('list').setDescription('See running giveaways'))
+      .toJSON(),
+  );
+
+  client.on('interactionCreate', async (i) => {
+    try {
+      // ---- Enter / leave button ----
+      if (i.isButton() && i.customId.startsWith('gw_enter_')) {
+        const g = findGw(i.customId.slice('gw_enter_'.length));
+        if (!g || g.ended) return i.reply({ content: 'This giveaway has ended.', flags: EPHEMERAL });
+        if (g.requiredRoleId && !i.member.roles.cache.has(g.requiredRoleId)) {
+          return i.reply({ content: `You need the <@&${g.requiredRoleId}> role to enter.`, flags: EPHEMERAL, allowedMentions: { parse: [] } });
+        }
+        const idx = g.entrants.indexOf(i.user.id);
+        if (idx === -1) g.entrants.push(i.user.id);
+        else g.entrants.splice(idx, 1);
+        save();
+        await i.update({ components: gwCard(g), flags: V2, allowedMentions: { parse: [] } });
+        return i.followUp({
+          content: idx === -1 ? `You entered the giveaway for **${clean(g.prize, 100)}**. Good luck!` : 'You left the giveaway.',
+          flags: EPHEMERAL,
+        });
+      }
+
+      if (!i.isChatInputCommand() || i.commandName !== 'giveaway') return;
+      if (!canHost(i.member)) return i.reply({ content: 'You do not have permission to run giveaways.', flags: EPHEMERAL });
+      const sub = i.options.getSubcommand();
+
+      if (sub === 'start') {
+        const ms = parseDuration(i.options.getString('duration', true));
+        if (!ms) return i.reply({ content: 'Invalid duration. Use something like `30m`, `12h`, `3d` or `1w`.', flags: EPHEMERAL });
+        if (ms < 60_000 || ms > 30 * 86_400_000) {
+          return i.reply({ content: 'A giveaway must last between 1 minute and 30 days.', flags: EPHEMERAL });
+        }
+        const target = i.options.getChannel('channel') ?? i.channel;
+        if (!target?.isTextBased()) return i.reply({ content: 'I cannot post in that channel.', flags: EPHEMERAL });
+
+        await i.deferReply({ flags: EPHEMERAL });
+        const g = {
+          id: randomBytes(3).toString('hex'),
+          channelId: target.id,
+          messageId: null,
+          prize: i.options.getString('prize', true).trim(),
+          description: (i.options.getString('description') || '').replace(/\\n/g, '\n').trim(),
+          winnersCount: i.options.getInteger('winners') ?? 1,
+          requiredRoleId: i.options.getRole('required_role')?.id || null,
+          hostId: i.user.id,
+          endsAt: Date.now() + ms,
+          entrants: [],
+          winners: [],
+          ended: false,
+        };
+        try {
+          const msg = await target.send({ components: gwCard(g), flags: V2, allowedMentions: { parse: [] } });
+          g.messageId = msg.id;
+        } catch (err) {
+          console.error('[giveaway start]', err.message);
+          return i.editReply('I could not post the giveaway. Check my permissions in that channel.');
+        }
+        list().push(g);
+        save();
+        console.log(`[giveaway] ${i.user.tag} started ${g.id}: ${g.prize}`);
+        return i.editReply(`Giveaway \`${g.id}\` started in ${target}. It ends <t:${unix(g.endsAt)}:R>.`);
+      }
+
+      if (sub === 'end') {
+        const g = findGw(i.options.getString('id', true));
+        if (!g) return i.reply({ content: 'No giveaway found with that ID.', flags: EPHEMERAL });
+        if (g.ended) return i.reply({ content: 'That giveaway has already ended. Use `/giveaway reroll` to pick new winners.', flags: EPHEMERAL });
+        await i.deferReply({ flags: EPHEMERAL });
+        await endGw(g);
+        return i.editReply(`Giveaway \`${g.id}\` ended. ${g.winners.length ? `Winners: ${mentions(g.winners)}` : 'There were not enough entries.'}`);
+      }
+
+      if (sub === 'reroll') {
+        const g = findGw(i.options.getString('id', true));
+        if (!g) return i.reply({ content: 'No giveaway found with that ID.', flags: EPHEMERAL });
+        if (!g.ended) return i.reply({ content: 'That giveaway is still running. Use `/giveaway end` first.', flags: EPHEMERAL });
+        const fresh = pickWinners(g, i.options.getInteger('winners') ?? 1, g.winners);
+        if (!fresh.length) return i.reply({ content: 'There is nobody left to pick from.', flags: EPHEMERAL });
+        await i.deferReply({ flags: EPHEMERAL });
+        g.winners = [...g.winners, ...fresh];
+        save();
+        await refreshGw(g);
+        await announce(g, fresh, true);
+        return i.editReply(`Rerolled: ${mentions(fresh)}.`);
+      }
+
+      if (sub === 'list') {
+        const running = list().filter((g) => !g.ended);
+        const body = running.length
+          ? running
+              .map((g) => `> \`${g.id}\` · **${clean(g.prize, 80)}** · ${g.entrants.length} entries · ends <t:${unix(g.endsAt)}:R> · <#${g.channelId}>`)
+              .join('\n')
+          : '> There are no running giveaways.';
+        return i.reply({ components: [note('Running Giveaways', body.replace(/^> /, ''))], flags: V2 | EPHEMERAL, allowedMentions: { parse: [] } });
+      }
+    } catch (err) {
+      console.error('[giveaway]', err);
+      const payload = { content: 'Something went wrong. Check the bot console.', flags: EPHEMERAL };
+      if (i.deferred || i.replied) i.followUp(payload).catch(() => {});
+      else if (i.isRepliable()) i.reply(payload).catch(() => {});
+    }
+  });
+
+  // ends giveaways on time (checked every 10 seconds, also catches up after a restart)
+  client.once('clientReady', () => {
+    let busy = false;
+    setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const now = Date.now();
+        for (const g of list().filter((x) => !x.ended && x.endsAt <= now)) await endGw(g);
+        // forget giveaways that ended more than 30 days ago
+        const before = list().length;
+        state.giveaways = list().filter((g) => !g.ended || now - (g.endedAt || g.endsAt) < 30 * 86_400_000);
+        if (state.giveaways.length !== before) save();
+      } catch (err) {
+        console.error('[giveaway timer]', err.message);
+      } finally {
+        busy = false;
+      }
+    }, 10_000);
+  });
+}
+
+/* ================================================================== */
+/* INVITE TRACKER (/invites, /invites-leaderboard)                    */
+/* ================================================================== */
+
+/**
+ * Works out which invite every new member used, and keeps a count per inviter:
+ *   Joins  - members who joined with their invites (since tracking started)
+ *   Left   - of those, how many left again
+ *   Fake   - joins from accounts younger than INVITE_FAKE_DAYS (default 7) days
+ *   Earlier - uses of their invites before tracking started (counted once, at first start)
+ *   Total  = Joins + Earlier - Left - Fake
+ *
+ * The bot needs the Manage Server permission to see invites.
+ * .env (optional): INVITE_FAKE_DAYS=7
+ */
+function setupInvites(ctx) {
+  const fakeDays = Math.max(0, Number(env('INVITE_FAKE_DAYS')) || 7);
+  const inv = () => {
+    const s = (state.invites ||= {});
+    s.members ||= {};
+    s.counts ||= {};
+    return s;
+  };
+  const countsFor = (id) => {
+    const c = inv().counts;
+    return (c[id] ||= { joins: 0, left: 0, fake: 0, earlier: 0 });
+  };
+  const total = (c) => Math.max(0, (c.joins || 0) + (c.earlier || 0) - (c.left || 0) - (c.fake || 0));
+
+  const cache = new Map(); // code -> { uses, inviterId }
+  let vanityUses = null;
+  let warned = false;
+
+  async function snapshot(guild) {
+    const invites = await guild.invites.fetch();
+    const map = new Map();
+    for (const x of invites.values()) map.set(x.code, { uses: x.uses ?? 0, inviterId: x.inviter?.id ?? null });
+    let vanity = null;
+    if (guild.vanityURLCode) vanity = await guild.fetchVanityData().then((v) => v.uses).catch(() => null);
+    return { map, vanity };
+  }
+
+  client.once('clientReady', async () => {
+    try {
+      const guild = await client.guilds.fetch(cfg.guildId);
+      const snap = await snapshot(guild);
+      for (const [k, v] of snap.map) cache.set(k, v);
+      vanityUses = snap.vanity;
+      // first run: credit everyone for the invite uses that already exist
+      const s = inv();
+      if (!s.seeded) {
+        for (const v of snap.map.values()) if (v.inviterId && v.uses) countsFor(v.inviterId).earlier += v.uses;
+        s.seeded = true;
+        save();
+      }
+      console.log(`[invites] tracking ${cache.size} invite links`);
+    } catch (err) {
+      console.error(`[invites] could not read invites (${err.message}). Give the bot the Manage Server permission.`);
+      warned = true;
+    }
+  });
+
+  client.on('inviteCreate', (x) => {
+    if (x.guild?.id === cfg.guildId) cache.set(x.code, { uses: x.uses ?? 0, inviterId: x.inviter?.id ?? null });
+  });
+  client.on('inviteDelete', (x) => {
+    if (x.guild?.id === cfg.guildId) setTimeout(() => cache.delete(x.code), 5_000); // let a join that used it up be matched first
+  });
+
+  client.on('guildMemberAdd', async (m) => {
+    try {
+      if (m.guild.id !== cfg.guildId || m.user.bot) return;
+      let snap;
+      try {
+        snap = await snapshot(m.guild);
+      } catch (err) {
+        if (!warned) console.error(`[invites] ${err.message}. Give the bot the Manage Server permission.`);
+        warned = true;
+        return;
+      }
+
+      let inviterId = null;
+      let code = null;
+      for (const [k, v] of snap.map) {
+        if (v.uses > (cache.get(k)?.uses ?? 0)) {
+          inviterId = v.inviterId;
+          code = k;
+          break;
+        }
+      }
+      if (!code) {
+        // a one-use / max-use invite disappears when it is used up
+        for (const [k, v] of cache) {
+          if (!snap.map.has(k)) {
+            inviterId = v.inviterId;
+            code = k;
+            break;
+          }
+        }
+      }
+      if (!code && snap.vanity !== null && vanityUses !== null && snap.vanity > vanityUses) code = 'vanity';
+      cache.clear();
+      for (const [k, v] of snap.map) cache.set(k, v);
+      vanityUses = snap.vanity;
+
+      const s = inv();
+      const prev = s.members[m.id];
+      const fake = Date.now() - m.user.createdTimestamp < fakeDays * 86_400_000;
+
+      if (prev && prev.inviterId && prev.inviterId === inviterId && prev.left) {
+        // same person rejoining through the same inviter: undo the "left" instead of counting a new join
+        const c = countsFor(inviterId);
+        c.left = Math.max(0, c.left - 1);
+      } else if (inviterId && inviterId !== m.id) {
+        const c = countsFor(inviterId);
+        c.joins++;
+        if (fake) c.fake++;
+      }
+      s.members[m.id] = { inviterId, code, at: Date.now(), fake, left: false };
+      save();
+
+      if (inviterId) {
+        const c = countsFor(inviterId);
+        ctx.logEvent?.(
+          'Invite Used',
+          [
+            `> **Member:** <@${m.id}>${fake ? ' *(new account, counted as fake)*' : ''}`,
+            `> **Invited By:** <@${inviterId}> · \`${code}\``,
+            `> **Their Invites:** ${total(c)}`,
+          ],
+          cfg.color,
+        );
+      }
+    } catch (err) {
+      console.error('[invites join]', err.message);
+    }
+  });
+
+  client.on('guildMemberRemove', (m) => {
+    try {
+      if (m.guild.id !== cfg.guildId) return;
+      const rec = inv().members[m.id];
+      if (!rec || !rec.inviterId || rec.left) return;
+      rec.left = true;
+      if (!rec.fake) countsFor(rec.inviterId).left++; // fake joins are already not counted
+      save();
+    } catch (err) {
+      console.error('[invites leave]', err.message);
+    }
+  });
+
+  commands.push(
+    new SlashCommandBuilder()
+      .setName('invites')
+      .setDescription('See how many people someone has invited')
+      .addUserOption((o) => o.setName('member').setDescription('Member to check (default: you)'))
+      .toJSON(),
+    new SlashCommandBuilder().setName('invites-leaderboard').setDescription('Top inviters in the server').toJSON(),
+  );
+
+  client.on('interactionCreate', async (i) => {
+    if (!i.isChatInputCommand() || (i.commandName !== 'invites' && i.commandName !== 'invites-leaderboard')) return;
+    try {
+      if (i.commandName === 'invites') {
+        const user = i.options.getUser('member') || i.user;
+        const c = inv().counts[user.id] || { joins: 0, left: 0, fake: 0, earlier: 0 };
+        const rec = inv().members[user.id];
+        const lines = [
+          `> **Total Invites:** ${total(c)}`,
+          `> **Joined:** ${c.joins || 0} · **Left:** ${c.left || 0} · **Fake:** ${c.fake || 0} · **Before Tracking:** ${c.earlier || 0}`,
+        ];
+        if (rec?.inviterId) lines.push(`> **Invited By:** <@${rec.inviterId}>`);
+        else if (rec?.code === 'vanity') lines.push('> **Joined With:** the server vanity link');
+        const c2 = shell(cfg.color, '');
+        avatarSection(c2, user.displayAvatarURL({ extension: 'png', size: 256 }), text(`## ${clean(user.username, 32)}'s Invites`), text(lines.join('\n')));
+        c2.addSeparatorComponents(divider()).addTextDisplayComponents(footerLine(Date.now()));
+        return i.reply({ components: [c2], flags: V2, allowedMentions: { parse: [] } });
+      }
+
+      const rows = Object.entries(inv().counts)
+        .map(([id, c]) => ({ id, n: total(c), c }))
+        .filter((r) => r.n > 0)
+        .sort((a, b) => b.n - a.n);
+      const top = rows.slice(0, 10);
+      const body = top.length
+        ? top.map((r, n) => `> **${n + 1}.** <@${r.id}> · **${r.n}** invite${r.n === 1 ? '' : 's'} (${r.c.left || 0} left, ${r.c.fake || 0} fake)`).join('\n')
+        : '> Nobody has invited anyone yet.';
+      const mine = rows.findIndex((r) => r.id === i.user.id);
+      const c = shell(cfg.color, '')
+        .addTextDisplayComponents(text(`## Top Inviters\n${body}${mine >= 0 ? `\n\n-# Your rank: #${mine + 1}` : ''}`))
+        .addSeparatorComponents(divider())
+        .addTextDisplayComponents(footerLine(Date.now()));
+      return i.reply({ components: [c], flags: V2, allowedMentions: { parse: [] } });
+    } catch (err) {
+      console.error('[invites]', err);
+      if (!i.replied) i.reply({ content: 'Something went wrong. Check the bot console.', flags: EPHEMERAL }).catch(() => {});
+    }
+  });
+}
+
+/* ================================================================== */
 /* START                                                            */
 /* ================================================================== */
 
@@ -5882,6 +6404,12 @@ setupErlcAuto(extraCtx);
 
 // /dm - see the DIRECT MESSAGES section above
 setupDm(extraCtx);
+
+// /giveaway - see the GIVEAWAYS section above
+setupGiveaways(extraCtx);
+
+// /invites, /invites-leaderboard - see the INVITE TRACKER section above
+setupInvites(extraCtx);
 
 client.login(cfg.token).catch((err) => {
   console.error(`\nLogin failed: ${err.message}`);
