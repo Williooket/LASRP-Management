@@ -1060,6 +1060,10 @@ async function sendKickBan(entries) {
 
 // set by the ER:LC AUTOMATION section: gets every new in-game join
 let onErlcJoins = null;
+// set by the ROLEPLAY LOG section: gets every new in-game command (for :log rplog)
+let onErlcCommands = null;
+// set by the ER:LC AUTOMATION section: sends an in-game command through the spaced-out queue
+let erlcRunCmd = null;
 
 async function pollLogs(full) {
   const L = state.logs;
@@ -1094,6 +1098,14 @@ async function pollLogs(full) {
   fresh.join.sort(byTs);
   fresh.kill.sort(byTs);
   fresh.command.sort(byTs);
+
+  if (onErlcCommands) {
+    try {
+      onErlcCommands(fresh.command);
+    } catch (err) {
+      console.error('[erlc commands]', err.message);
+    }
+  }
 
   await sendLines(
     cfg.commandLogChannelId,
@@ -3887,6 +3899,7 @@ function setupWelcome(ctx) {
  *
  * .env (all optional except the channels you want to use):
  *   COUNTING_CHANNEL_ID=        channel for the counting game
+ *   COUNT_ADMIN_ROLE_IDS=       roles that can use /count-set (management always can)
  *   BLACKJACK_CHANNEL_ID=       /blackjack only works here (blank = anywhere)
  *   CURRENCY_SYMBOL=$
  *   STARTING_BALANCE=0
@@ -4273,6 +4286,50 @@ function setupGames(ctx) {
   }
 
   /* ---------------- counting ---------------- */
+
+  // /count-set: high ranks set the current number, counting carries on from the next one
+  const countAdminRoleIds = ids(process.env.COUNT_ADMIN_ROLE_IDS);
+  const canSetCount = (m) => Boolean(m) && (isMgmt(m) || countAdminRoleIds.some((id) => m.roles.cache.has(id)));
+
+  commands.push(
+    new SlashCommandBuilder()
+      .setName('count-set')
+      .setDescription('Set the current counting number (high ranks)')
+      .addIntegerOption((o) =>
+        o.setName('number').setDescription('The last number counted. The next person types this + 1').setRequired(true).setMinValue(0).setMaxValue(1_000_000_000),
+      )
+      .toJSON(),
+  );
+
+  client.on('interactionCreate', async (i) => {
+    try {
+      if (!i.isChatInputCommand() || i.commandName !== 'count-set') return;
+      if (!canSetCount(i.member)) return i.reply({ content: 'Only high ranks can set the count.', flags: EPHEMERAL });
+      if (!gcfg.countingChannelId) return i.reply({ content: 'COUNTING_CHANNEL_ID is not set in .env.', flags: EPHEMERAL });
+
+      const n = i.options.getInteger('number', true);
+      const c = counting();
+      const before = c.count;
+      c.count = n;
+      c.lastUserId = null; // anyone can type the next number, including the person who set it
+      if (n > c.high) c.high = n;
+      save();
+      console.log(`[counting] ${i.user.tag} set the count ${before} -> ${n}`);
+
+      const ch = await client.channels.fetch(gcfg.countingChannelId).catch(() => null);
+      await ch
+        ?.send({
+          components: [note('Count Set', `<@${i.user.id}> set the count to **${n}**.\n> The next number is **${n + 1}**.`, GREEN)],
+          flags: V2,
+          allowedMentions: { parse: [] },
+        })
+        .catch(() => {});
+      return i.reply({ content: `The count is now **${n}** (was ${before}). The next number is **${n + 1}**.`, flags: EPHEMERAL });
+    } catch (err) {
+      console.error('[count-set]', err);
+      if (i.isRepliable() && !i.replied && !i.deferred) i.reply({ content: 'Something went wrong. Check the bot console.', flags: EPHEMERAL }).catch(() => {});
+    }
+  });
 
   client.on('messageCreate', async (m) => {
     try {
@@ -5527,6 +5584,7 @@ function setupErlcAuto(ctx) {
       pump();
     });
   }
+  erlcRunCmd = runCmd;
   async function pump() {
     if (pumping) return;
     pumping = true;
@@ -6143,13 +6201,26 @@ function setupGiveaways(ctx) {
             const label = `${g.ended ? '[Ended] ' : ''}${g.prize} · ${g.entrants.length} entr${g.entrants.length === 1 ? 'y' : 'ies'} · ${g.id}`;
             return { name: label.length > 100 ? `${label.slice(0, 97)}...` : label, value: g.id };
           });
+        if (!choices.length) {
+          choices.push({
+            name: list().length ? 'No giveaway matches that search' : 'No giveaways saved yet. Start one with /giveaway start',
+            value: 'none',
+          });
+        }
         return i.respond(choices).catch(() => {});
       }
 
       if (!i.isChatInputCommand() || i.commandName !== 'giveaway-entries') return;
       if (!canHost(i.member)) return i.reply({ content: 'You do not have permission to view giveaway entries.', flags: EPHEMERAL });
       const g = findGw(i.options.getString('giveaway', true));
-      if (!g) return i.reply({ content: 'No giveaway found. Pick one from the list.', flags: EPHEMERAL });
+      if (!g) {
+        return i.reply({
+          content: list().length
+            ? 'No giveaway found. Pick one from the list.'
+            : 'The bot has no saved giveaways. Giveaways started before the Railway Volume was attached, or by another copy of the bot, are not saved here. Start a new one with `/giveaway start`.',
+          flags: EPHEMERAL,
+        });
+      }
 
       const guild = client.guilds.cache.get(cfg.guildId);
       const lines = g.entrants.map(
@@ -6415,6 +6486,577 @@ function setupInvites(ctx) {
 }
 
 /* ================================================================== */
+/* ROLEPLAY LOG (in-game ;rplog)                                       */
+/* ================================================================== */
+
+/**
+ * In-game (ER:LC chat):
+ *   ;rplog <player>, <rp type>, <duration>     e.g.  ;rplog xmas, roadwork, 30m   (part of a name is fine)
+ *   ;rpend <player>                              ends an RP early (the player, whoever logged it, or staff)
+ *   Durations: 30m, 1h, 1h30m, or a plain number of minutes.
+ *
+ * The log is posted to RPLOG_CHANNEL_ID and the player gets an in-game PM.
+ * When the time is up the player gets a PM and the channel is told.
+ * If the player leaves the game first, the channel is told it ended early.
+ *
+ * How the bot hears ;rplog: ER:LC sends every chat message that starts with ; to the
+ * "Event Webhook" URL in your private server settings. This bot runs a small web server for that
+ * (Railway: Settings > Networking > Generate Domain, then paste https://<domain>/erlc/events in-game).
+ * Backup with no webhook:  :log rplog xmas, roadwork, 30m   (read from the command logs).
+ *
+ * .env:
+ *   RPLOG_CHANNEL_ID=            channel for the RP logs
+ *   RPLOG_STAFF_ONLY=false       true = only in-game staff (helper and up) can log RPs
+ *   RPLOG_MAX_MINUTES=180        longest RP that can be logged
+ *   RPLOG_STAFF_ROLE_IDS=        Discord roles that can use /rplog start|end|history (management always can)
+ *
+ * Discord:
+ *   /rplog active                       everyone: what is running now (private reply)
+ *   /rplog start player type duration   staff: log one from Discord (player must be in the server)
+ *   /rplog end player                   staff: end one early (the player gets a PM)
+ *   /rplog history [player]             staff: the last 7 days
+ *   PORT                         set by Railway automatically (defaults to 3000)
+ */
+function setupRpLog(ctx) {
+  const http = require('http');
+  const crypto = require('crypto');
+
+  const channelId = (env('RPLOG_CHANNEL_ID').match(/\d{17,20}/) || [])[0] || '';
+  const staffOnly = env('RPLOG_STAFF_ONLY').toLowerCase() === 'true';
+  const maxMinutes = Math.min(1440, Math.max(5, parseInt(env('RPLOG_MAX_MINUTES', '180'), 10) || 180));
+  const port = Number(process.env.PORT) || 3000;
+
+  const list = () => (state.rplogs ||= []);
+  const run = (command) => (erlcRunCmd ? erlcRunCmd(command) : erlcCommand(command).catch((err) => console.error(`[rplog] "${command}" failed: ${err.message}`)));
+  const safe = (s, n = 60) => clean(s, n).replace(/[*_~|>#\\]/g, '');
+  const lower = (s) => String(s || '').toLowerCase();
+  const samePlayer = (a, b) => (a.id && b.id ? a.id === b.id : lower(a.name) === lower(b.name));
+
+  function parseRpDuration(s) {
+    const t = lower(s).replace(/\s+/g, '');
+    if (/^\d+$/.test(t)) return Number(t) * 60_000;
+    const m = /^(?:(\d+)h(?:ours?|rs?)?)?(?:(\d+)m(?:ins?|inutes?)?)?$/.exec(t);
+    if (!m || (!m[1] && !m[2])) return null;
+    return (Number(m[1] || 0) * 60 + Number(m[2] || 0)) * 60_000;
+  }
+
+  function findPlayer(players, query) {
+    const q = lower(query).replace(/^@/, '').trim();
+    if (!q) return {};
+    const exact = players.filter((p) => lower(p.name) === q);
+    if (exact.length) return { p: exact[0] };
+    for (const test of [(n) => n.startsWith(q), (n) => n.includes(q)]) {
+      const hits = players.filter((p) => test(lower(p.name)));
+      if (hits.length === 1) return { p: hits[0] };
+      if (hits.length > 1) return { many: hits };
+    }
+    return {};
+  }
+
+  /* ---------------- Discord cards ---------------- */
+
+  const reasonText = (e) =>
+    e.endReason === 'time'
+      ? 'Time is up'
+      : e.endReason === 'left'
+        ? 'Player left the game'
+        : e.endedByDiscordId
+          ? `Ended early by <@${e.endedByDiscordId}> (Discord)`
+          : `Ended early by \`${safe(e.endedBy || 'staff', 40)}\``;
+
+  function logCard(e) {
+    const status = e.ended ? `Ended · ${reasonText(e)}` : `Active, ends <t:${unix(e.endsAt)}:R>`;
+    return shell(e.ended ? 0x7f8c8d : cfg.color, '')
+      .addTextDisplayComponents(
+        text(
+          '## Roleplay Log\n' +
+            fieldBlock([
+              ['Player', `\`${safe(e.player.name, 40)}\``],
+              ['Roleplay', safe(e.type, 60)],
+              ['Duration', fmtDur(e.endsAt - e.startedAt)],
+              ['Started', `<t:${unix(e.startedAt)}:f>`],
+              ['Status', status],
+              ['Logged By', e.by.discordId ? `<@${e.by.discordId}> (Discord)` : `\`${safe(e.by.name, 40)}\``],
+            ]),
+        ),
+      )
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(footerLine(e.startedAt));
+  }
+
+  function endCard(e) {
+    return shell(e.endReason === 'left' ? 0xc0392b : cfg.color, '')
+      .addTextDisplayComponents(
+        text(
+          '## Roleplay Ended\n' +
+            fieldBlock([
+              ['Player', `\`${safe(e.player.name, 40)}\``],
+              ['Roleplay', safe(e.type, 60)],
+              ['Reason', reasonText(e)],
+              ['Lasted', fmtDur(e.endedAt - e.startedAt)],
+            ]),
+        ),
+      )
+      .addSeparatorComponents(divider())
+      .addTextDisplayComponents(footerLine(e.endedAt));
+  }
+
+  async function logChannel() {
+    if (!channelId) return null;
+    try {
+      return await client.channels.fetch(channelId);
+    } catch (err) {
+      console.error(`[rplog] cannot open RPLOG_CHANNEL_ID: ${err.message}`);
+      return null;
+    }
+  }
+
+  /* ---------------- start / end ---------------- */
+
+  async function finish(e, reason, byName = null, byDiscordId = null) {
+    if (e.ended) return;
+    e.ended = true;
+    e.endedAt = Date.now();
+    e.endReason = reason;
+    e.endedBy = byName;
+    e.endedByDiscordId = byDiscordId;
+    save();
+    console.log(`[rplog] ${e.player.name} ${e.type} ended (${reason})`);
+
+    if (reason === 'time') run(`:pm ${e.player.name} Your ${safe(e.type, 40)} roleplay has ended. Time is up.`);
+    if (reason === 'ended') run(`:pm ${e.player.name} Your ${safe(e.type, 40)} roleplay was ended by ${safe(byName, 30)}.`);
+
+    const ch = await logChannel();
+    if (!ch) return;
+    if (e.messageId) {
+      const msg = await ch.messages.fetch(e.messageId).catch(() => null);
+      if (msg) await msg.edit({ components: [logCard(e)], flags: V2, allowedMentions: { parse: [] } }).catch(() => {});
+    }
+    await ch
+      .send({
+        components: [endCard(e)],
+        flags: V2,
+        allowedMentions: { parse: [] },
+        ...(e.messageId ? { reply: { messageReference: e.messageId, failIfNotExists: false } } : {}),
+      })
+      .catch((err) => console.error(`[rplog] could not post the end log: ${err.message}`));
+  }
+
+  // starts an RP (used by ;rplog in-game and /rplog start on Discord). Returns { e } or { error }.
+  async function startRp(player, type, ms, by) {
+    const already = list().find((x) => !x.ended && samePlayer(x.player, player));
+    if (already) return { error: `${player.name} already has an active ${safe(already.type, 30)} roleplay. End it first with ;rpend ${player.name}` };
+    if (list().filter((x) => !x.ended).length >= 50) return { error: 'Too many roleplays are active right now. Try again later.' };
+
+    const now = Date.now();
+    const e = {
+      id: crypto.randomBytes(3).toString('hex'),
+      player,
+      type: clean(type, 60),
+      startedAt: now,
+      endsAt: now + ms,
+      by,
+      channelId,
+      messageId: null,
+      ended: false,
+    };
+    list().push(e);
+    save();
+    console.log(`[rplog] ${player.name} ${e.type} started for ${fmtDur(ms)} by ${by.name}`);
+
+    run(`:pm ${player.name} Your ${safe(e.type, 40)} roleplay is logged for ${fmtDur(ms)}. You will get a message when it ends.`);
+
+    const ch = await logChannel();
+    if (ch) {
+      const msg = await ch
+        .send({ components: [logCard(e)], flags: V2, allowedMentions: { parse: [] } })
+        .catch((err) => console.error(`[rplog] could not post the log: ${err.message}`));
+      if (msg) {
+        e.messageId = msg.id;
+        save();
+      }
+    }
+    return { e };
+  }
+
+  const lastUse = new Map(); // anti-spam: one command per player every 5 seconds
+
+  async function handle(raw, issuer, source) {
+    const m = /^[;:]\s*(?:log\s+;?\s*)?(rplog|rpend)\b\s*(.*)$/i.exec(String(raw || '').trim());
+    if (!m) return;
+    const cmd = m[1].toLowerCase();
+    const args = m[2].trim();
+
+    let full;
+    try {
+      full = await getFull(5_000);
+    } catch (err) {
+      if (err.status === 422 || err.code === 3002) full = { players: [], staff: null };
+      else return console.error(`[rplog] could not read the server: ${err.message}`);
+    }
+    const players = full.players;
+
+    // who typed it
+    issuer = { name: issuer?.name && issuer.name !== 'Unknown' ? String(issuer.name) : null, id: Number(issuer?.id) || null };
+    const issuerInGame = players.find((p) => (issuer.id && p.id === issuer.id) || (issuer.name && lower(p.name) === lower(issuer.name)));
+    if (issuerInGame) issuer = { name: issuerInGame.name, id: issuerInGame.id };
+    else if (!issuer.name && issuer.id) issuer.name = await robloxName(issuer.id);
+    if (!issuer.name) {
+      return console.warn(`[rplog] "${clean(raw, 100)}" ignored: could not tell who sent it (${source}). Send me the [rplog] webhook lines from the logs.`);
+    }
+    const tell = (msg) => run(`:pm ${issuer.name} ${msg}`);
+    const isStaff = rankFor(issuer.id, issuerInGame, full.staff) !== 'Member';
+
+    const key = lower(issuer.name);
+    if (Date.now() - (lastUse.get(key) || 0) < 5_000) return;
+    lastUse.set(key, Date.now());
+    console.log(`[rplog] ${issuer.name}: ${clean(raw, 120)} (${source})`);
+
+    /* ---- ;rpend <player> ---- */
+    if (cmd === 'rpend') {
+      const active = list().filter((e) => !e.ended);
+      let e;
+      if (args) {
+        const q = lower(args).replace(/^@/, '');
+        e = active.find((x) => lower(x.player.name) === q) || active.find((x) => lower(x.player.name).startsWith(q)) || active.find((x) => lower(x.player.name).includes(q));
+      } else {
+        e = active.find((x) => samePlayer(x.player, issuer)) || active.find((x) => samePlayer(x.by, issuer));
+      }
+      if (!e) return tell(args ? `No active roleplay found for "${safe(args, 30)}".` : 'You have no active roleplay. Use ;rpend <player>.');
+      if (!isStaff && !samePlayer(e.player, issuer) && !samePlayer(e.by, issuer)) {
+        return tell('Only the player, whoever logged it, or staff can end this roleplay.');
+      }
+      await finish(e, 'ended', issuer.name);
+      if (!samePlayer(e.player, issuer)) tell(`Ended ${e.player.name}'s ${safe(e.type, 40)} roleplay.`);
+      return;
+    }
+
+    /* ---- ;rplog <player>, <type>, <duration> ---- */
+    if (staffOnly && !isStaff) return tell('Only staff can log roleplays.');
+
+    let parts = args.split(',').map((s) => s.trim()).filter(Boolean);
+    if (parts.length < 3) {
+      // also accept  ;rplog xmas roadwork 30m
+      const words = args.split(/\s+/).filter(Boolean);
+      if (words.length >= 3) parts = [words[0], words.slice(1, -1).join(' '), words[words.length - 1]];
+    }
+    if (parts.length < 3) return tell('Usage: ;rplog <player>, <rp type>, <duration>   e.g. ;rplog john, roadwork, 30m');
+    const [who, type, durText] = [parts[0], parts.slice(1, -1).join(', '), parts[parts.length - 1]];
+
+    const ms = parseRpDuration(durText);
+    if (!ms || ms < 60_000) return tell(`"${safe(durText, 20)}" is not a valid time. Use 30m, 1h or 1h30m.`);
+    if (ms > maxMinutes * 60_000) return tell(`The longest roleplay you can log is ${fmtDur(maxMinutes * 60_000)}.`);
+
+    const target = ['me', 'self', 'myself'].includes(lower(who)) ? { p: issuerInGame } : findPlayer(players, who);
+    if (target.many) return tell(`Several players match "${safe(who, 20)}": ${target.many.slice(0, 3).map((p) => p.name).join(', ')}. Type more of the name.`);
+    if (!target.p) return tell(`No player named "${safe(who, 20)}" is in the server.`);
+    const player = { name: target.p.name, id: target.p.id };
+
+    const res = await startRp(player, type, ms, issuer);
+    if (res.error) return tell(res.error);
+    if (!samePlayer(player, issuer)) tell(`Logged ${player.name}'s ${safe(res.e.type, 40)} roleplay for ${fmtDur(ms)}.`);
+  }
+
+  /* ---------------- Discord: /rplog active | start | end | history ---------------- */
+
+  const staffRoleIds = [...new Set(env('RPLOG_STAFF_ROLE_IDS').match(/\d{17,20}/g) || [])];
+  const isRpStaff = (m) => Boolean(m) && (isMgmt(m) || staffRoleIds.some((id) => m.roles.cache.has(id)));
+
+  commands.push(
+    new SlashCommandBuilder()
+      .setName('rplog')
+      .setDescription('In-game roleplay logs')
+      .addSubcommand((s) => s.setName('active').setDescription('See every roleplay running right now'))
+      .addSubcommand((s) =>
+        s
+          .setName('start')
+          .setDescription('Log a roleplay for a player in the server (staff)')
+          .addStringOption((o) => o.setName('player').setDescription('Player in the server').setRequired(true).setAutocomplete(true).setMaxLength(40))
+          .addStringOption((o) => o.setName('type').setDescription('What the roleplay is, e.g. roadwork').setRequired(true).setMaxLength(60))
+          .addStringOption((o) => o.setName('duration').setDescription('30m, 1h, 1h30m or minutes').setRequired(true).setMaxLength(12)),
+      )
+      .addSubcommand((s) =>
+        s
+          .setName('end')
+          .setDescription('End a running roleplay early (staff)')
+          .addStringOption((o) => o.setName('player').setDescription('Player with a running roleplay').setRequired(true).setAutocomplete(true).setMaxLength(40)),
+      )
+      .addSubcommand((s) =>
+        s
+          .setName('history')
+          .setDescription('Roleplays from the last 7 days (staff)')
+          .addStringOption((o) => o.setName('player').setDescription('Only this player (part of the name is fine)').setMaxLength(40)),
+      )
+      .toJSON(),
+  );
+
+  const left = (e) => `<t:${unix(e.endsAt)}:R>`;
+
+  client.on('interactionCreate', async (i) => {
+    try {
+      if (i.isAutocomplete() && i.commandName === 'rplog') {
+        const sub = i.options.getSubcommand(false);
+        const typed = lower(i.options.getFocused());
+        let names = [];
+        if (sub === 'end') {
+          names = list().filter((e) => !e.ended).map((e) => ({ name: `${e.player.name} · ${clean(e.type, 40)}`, value: e.player.name }));
+        } else {
+          try {
+            names = (await getFull(15_000)).players.map((p) => ({ name: p.name, value: p.name }));
+          } catch {
+            names = [];
+          }
+        }
+        return i
+          .respond(names.filter((n) => !typed || lower(n.name).includes(typed)).slice(0, 25).map((n) => ({ name: n.name.slice(0, 100), value: n.value.slice(0, 100) })))
+          .catch(() => {});
+      }
+      if (!i.isChatInputCommand() || i.commandName !== 'rplog') return;
+      const sub = i.options.getSubcommand();
+
+      if (sub === 'active') {
+        const active = list().filter((e) => !e.ended).sort((a, b) => a.endsAt - b.endsAt);
+        const body = active.length
+          ? active
+              .slice(0, 25)
+              .map((e) => `> **${safe(e.player.name, 40)}** · ${safe(e.type, 40)} · ends ${left(e)}`)
+              .join('\n')
+          : '*No roleplays are running right now.*';
+        const card = shell(cfg.color, '')
+          .addTextDisplayComponents(text(`## Active Roleplays\n-# ${active.length} running\n\n${body}`))
+          .addSeparatorComponents(divider())
+          .addTextDisplayComponents(footerLine(Date.now()));
+        return i.reply({ components: [card], flags: V2 | EPHEMERAL, allowedMentions: { parse: [] } });
+      }
+
+      if (!isRpStaff(i.member)) return i.reply({ content: 'Only staff can use this.', flags: EPHEMERAL });
+      const by = { name: `${i.member.displayName} (Discord)`, id: null, discordId: i.user.id };
+
+      if (sub === 'start') {
+        await i.deferReply({ flags: EPHEMERAL });
+        const ms = parseRpDuration(i.options.getString('duration', true));
+        if (!ms || ms < 60_000) return i.editReply('That is not a valid time. Use 30m, 1h, 1h30m or a number of minutes.');
+        if (ms > maxMinutes * 60_000) return i.editReply(`The longest roleplay you can log is ${fmtDur(maxMinutes * 60_000)}.`);
+        let players;
+        try {
+          players = (await getFull(5_000)).players;
+        } catch (err) {
+          return i.editReply(err.status === 422 || err.code === 3002 ? 'The server is empty right now.' : erlcHint(err));
+        }
+        const who = i.options.getString('player', true);
+        const t = findPlayer(players, who);
+        if (t.many) return i.editReply(`Several players match "${safe(who, 20)}": ${t.many.slice(0, 5).map((p) => p.name).join(', ')}.`);
+        if (!t.p) return i.editReply(`No player named "${safe(who, 20)}" is in the server.`);
+        const res = await startRp({ name: t.p.name, id: t.p.id }, i.options.getString('type', true), ms, by);
+        if (res.error) return i.editReply(res.error.replace(/;rpend/g, '/rplog end or ;rpend'));
+        return i.editReply(`Logged **${safe(t.p.name, 40)}**'s ${safe(res.e.type, 60)} roleplay for ${fmtDur(ms)}. It ends ${left(res.e)}.`);
+      }
+
+      if (sub === 'end') {
+        const q = lower(i.options.getString('player', true)).replace(/^@/, '');
+        const active = list().filter((e) => !e.ended);
+        const e = active.find((x) => lower(x.player.name) === q) || active.find((x) => lower(x.player.name).startsWith(q)) || active.find((x) => lower(x.player.name).includes(q));
+        if (!e) return i.reply({ content: 'No running roleplay found for that player.', flags: EPHEMERAL });
+        await i.deferReply({ flags: EPHEMERAL });
+        await finish(e, 'ended', i.member.displayName, i.user.id);
+        return i.editReply(`Ended **${safe(e.player.name, 40)}**'s ${safe(e.type, 60)} roleplay. They were told in-game.`);
+      }
+
+      if (sub === 'history') {
+        const q = lower(i.options.getString('player') || '');
+        const rows = list()
+          .filter((e) => !q || lower(e.player.name).includes(q))
+          .sort((a, b) => b.startedAt - a.startedAt)
+          .slice(0, 20);
+        const status = (e) => (e.ended ? (e.endReason === 'time' ? 'finished' : e.endReason === 'left' ? 'left the game' : 'ended early') : 'running');
+        const body = rows.length
+          ? rows
+              .map((e) => `> <t:${unix(e.startedAt)}:d> **${safe(e.player.name, 40)}** · ${safe(e.type, 40)} · ${fmtDur((e.ended ? e.endedAt : Date.now()) - e.startedAt)} · ${status(e)}`)
+              .join('\n')
+          : '*No roleplays found in the last 7 days.*';
+        const card = shell(cfg.color, '')
+          .addTextDisplayComponents(text(`## Roleplay History${q ? ` · ${safe(q, 30)}` : ''}\n-# Last 7 days, newest first\n\n${body}`))
+          .addSeparatorComponents(divider())
+          .addTextDisplayComponents(footerLine(Date.now()));
+        return i.reply({ components: [card], flags: V2 | EPHEMERAL, allowedMentions: { parse: [] } });
+      }
+    } catch (err) {
+      console.error('[rplog]', err);
+      const payload = { content: 'Something went wrong. Check the bot console.', flags: EPHEMERAL };
+      if (i.deferred || i.replied) i.editReply(payload).catch(() => {});
+      else if (i.isRepliable()) i.reply(payload).catch(() => {});
+    }
+  });
+
+  /* ---------------- timer + leave check (every 15 seconds) ---------------- */
+
+  let ticking = false;
+  async function tick() {
+    if (ticking) return;
+    ticking = true;
+    try {
+      const active = list().filter((e) => !e.ended);
+      if (active.length) {
+        let players = null; // null = could not check, so nobody is marked as left
+        try {
+          players = (await getFull(10_000)).players;
+        } catch (err) {
+          if (err.status === 422 || err.code === 3002) players = []; // server empty / offline
+        }
+        for (const e of active) {
+          if (players) {
+            const here = players.some((p) => samePlayer(p, e.player));
+            e.misses = here ? 0 : (e.misses || 0) + 1;
+            if (e.misses >= 2) {
+              await finish(e, 'left'); // missing twice in a row = left the game
+              continue;
+            }
+          }
+          if (Date.now() >= e.endsAt) await finish(e, 'time');
+        }
+      }
+      // forget ended RPs after 7 days
+      const before = list().length;
+      state.rplogs = list().filter((e) => !e.ended || Date.now() - e.endedAt < 7 * 86_400_000);
+      if (state.rplogs.length !== before) save();
+    } catch (err) {
+      console.error('[rplog tick]', err.message);
+    } finally {
+      ticking = false;
+    }
+  }
+
+  /* ---------------- backup: ":log rplog ..." from the command logs ---------------- */
+
+  onErlcCommands = (cmds) => {
+    for (const e of cmds) {
+      if (/^:log\s+;?\s*(rplog|rpend)\b/i.test(e.command.trim())) {
+        handle(e.command, e.player, 'command log').catch((err) => console.error('[rplog]', err.message));
+      }
+    }
+  };
+
+  /* ---------------- ER:LC Event Webhook (";" messages) ---------------- */
+
+  // PRC's public key from https://apidocs.erlc.gg/event-webhooks (can be replaced with ERLC_WEBHOOK_PUBLIC_KEY)
+  let prcKey = null;
+  try {
+    prcKey = crypto.createPublicKey({
+      key: Buffer.from(env('ERLC_WEBHOOK_PUBLIC_KEY') || 'MCowBQYDK2VwAyEAjSICb9pp0kHizGQtdG8ySWsDChfGqi+gyFCttigBNOA=', 'base64'),
+      format: 'der',
+      type: 'spki',
+    });
+  } catch (err) {
+    console.error(`[rplog] bad ER:LC webhook public key: ${err.message}`);
+  }
+
+  // The payload layout is not documented, so look for any text starting with ";" and the player near it.
+  function findMessages(node, parents = [], out = [], depth = 0) {
+    if (!node || typeof node !== 'object' || depth > 6) return out;
+    if (Array.isArray(node)) {
+      for (const n of node) findMessages(n, parents, out, depth + 1);
+      return out;
+    }
+    const hit = Object.values(node).find((v) => typeof v === 'string' && v.trim().startsWith(';'));
+    if (hit) out.push({ text: hit.trim(), chain: [node, ...parents] });
+    for (const v of Object.values(node)) if (v && typeof v === 'object') findMessages(v, [node, ...parents], out, depth + 1);
+    return out;
+  }
+
+  function playerFrom(obj) {
+    const nameRe = /^[A-Za-z0-9_]{3,20}$/;
+    for (const [k, v] of Object.entries(obj)) {
+      if (!/player|origin|sender|author|speaker|user|caller|executor|source/i.test(k)) continue;
+      if (typeof v === 'string' && /^[A-Za-z0-9_]{3,20}:\d+$/.test(v)) return parsePl(v);
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const n = v.Name ?? v.Username ?? v.name ?? v.username ?? v.PlayerName;
+        const id = v.UserId ?? v.Id ?? v.userId ?? v.id ?? v.PlayerId;
+        if (n || id) return { name: n ? String(n) : null, id: Number(id) || null };
+      }
+    }
+    const n = Object.entries(obj).find(([k, v]) => /^(player|origin|sender|author|user)?_?(name|username)$/i.test(k) && typeof v === 'string' && nameRe.test(v));
+    const id = Object.entries(obj).find(([k, v]) => /^(player|origin|sender|author|user)_?id$|^userid$/i.test(k) && Number(v));
+    const loose = Object.entries(obj).find(([k, v]) => /player|origin|sender|author|speaker|user/i.test(k) && typeof v === 'string' && nameRe.test(v));
+    const name = n?.[1] || loose?.[1] || null;
+    if (name || id) return { name, id: id ? Number(id[1]) : null };
+    return null;
+  }
+
+  const seenSigs = [];
+  let payloadsLogged = 0;
+
+  const server = http.createServer((req, res) => {
+    if (req.method !== 'POST') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      return res.end('LASRP Management is running.');
+    }
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 65_536) req.destroy();
+      else chunks.push(c);
+    });
+    req.on('error', () => {});
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      const sig = String(req.headers['x-signature-ed25519'] || '');
+      const ts = String(req.headers['x-signature-timestamp'] || '');
+      let ok = false;
+      if (prcKey && /^[0-9a-f]{128}$/i.test(sig) && /^\d{1,13}$/.test(ts)) {
+        try {
+          ok = crypto.verify(null, Buffer.concat([Buffer.from(ts, 'utf8'), raw]), prcKey, Buffer.from(sig, 'hex'));
+        } catch {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        res.writeHead(401, { 'Content-Type': 'text/plain' });
+        return res.end('invalid signature');
+      }
+      const tsSec = ts.length > 11 ? Number(ts) / 1000 : Number(ts);
+      if (Math.abs(Date.now() / 1000 - tsSec) > 900) {
+        console.warn('[rplog] webhook ignored: timestamp too old');
+        res.writeHead(401, { 'Content-Type': 'text/plain' });
+        return res.end('stale timestamp');
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+
+      if (seenSigs.includes(sig)) return; // same event sent twice
+      seenSigs.push(sig);
+      if (seenSigs.length > 300) seenSigs.splice(0, 100);
+
+      let body;
+      try {
+        body = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+      const found = findMessages(body);
+      if (payloadsLogged < 5 && found.some((f) => /^;\s*(rplog|rpend)\b/i.test(f.text))) {
+        payloadsLogged++;
+        console.log(`[rplog] webhook payload: ${raw.toString('utf8').slice(0, 800)}`);
+      }
+      for (const f of found) {
+        if (!/^;\s*(rplog|rpend)\b/i.test(f.text)) continue;
+        let issuer = null;
+        for (const o of f.chain) if ((issuer = playerFrom(o))) break;
+        handle(f.text, issuer, 'webhook').catch((err) => console.error('[rplog]', err.message));
+      }
+    });
+  });
+  server.on('error', (err) => console.error(`[rplog] web server could not start on port ${port}: ${err.message}`));
+  server.listen(port, () => console.log(`[rplog] listening for the ER:LC Event Webhook on port ${port} (any path, e.g. /erlc/events)`));
+
+  client.once('clientReady', () => {
+    tick();
+    setInterval(tick, 15_000);
+  });
+  console.log(`[rplog] ;rplog loaded · channel=${channelId || 'NOT SET (RPLOG_CHANNEL_ID)'} · staff only=${staffOnly} · max=${maxMinutes}m`);
+}
+
+/* ================================================================== */
 /* START                                                            */
 /* ================================================================== */
 
@@ -6484,6 +7126,9 @@ setupGiveaways(extraCtx);
 
 // /invites, /invites-leaderboard - see the INVITE TRACKER section above
 setupInvites(extraCtx);
+
+// ;rplog in-game roleplay logs - see the ROLEPLAY LOG section above
+setupRpLog(extraCtx);
 
 client.login(cfg.token).catch((err) => {
   console.error(`\nLogin failed: ${err.message}`);
