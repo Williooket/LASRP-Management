@@ -6682,7 +6682,7 @@ function setupRpLog(ctx) {
   const lastUse = new Map(); // anti-spam: one command per player every 5 seconds
 
   async function handle(raw, issuer, source) {
-    const m = /^[;:]\s*(?:log\s+;?\s*)?(rplog|rpend)\b\s*(.*)$/i.exec(String(raw || '').trim());
+    const m = /^[;:]?\s*(?:log\s+;?\s*)?(rplog|rpend)\b\s*(.*)$/i.exec(String(raw || '').trim());
     if (!m) return;
     const cmd = m[1].toLowerCase();
     const args = m[2].trim();
@@ -6701,13 +6701,15 @@ function setupRpLog(ctx) {
     const issuerInGame = players.find((p) => (issuer.id && p.id === issuer.id) || (issuer.name && lower(p.name) === lower(issuer.name)));
     if (issuerInGame) issuer = { name: issuerInGame.name, id: issuerInGame.id };
     else if (!issuer.name && issuer.id) issuer.name = await robloxName(issuer.id);
-    if (!issuer.name) {
-      return console.warn(`[rplog] "${clean(raw, 100)}" ignored: could not tell who sent it (${source}). Send me the [rplog] webhook lines from the logs.`);
+    const knownIssuer = Boolean(issuer.name);
+    if (!knownIssuer) {
+      console.warn(`[rplog] could not tell who sent "${clean(raw, 100)}" (${source}). It still runs, but errors cannot be PMed back.`);
+      issuer.name = 'In-game';
     }
-    const tell = (msg) => run(`:pm ${issuer.name} ${msg}`);
+    const tell = (msg) => (knownIssuer ? run(`:pm ${issuer.name} ${msg}`) : console.log(`[rplog] (not sent, sender unknown) ${msg}`));
     const isStaff = rankFor(issuer.id, issuerInGame, full.staff) !== 'Member';
 
-    const key = lower(issuer.name);
+    const key = knownIssuer ? lower(issuer.name) : lower(raw);
     if (Date.now() - (lastUse.get(key) || 0) < 5_000) return;
     lastUse.set(key, Date.now());
     console.log(`[rplog] ${issuer.name}: ${clean(raw, 120)} (${source})`);
@@ -6957,7 +6959,7 @@ function setupRpLog(ctx) {
       for (const n of node) findMessages(n, parents, out, depth + 1);
       return out;
     }
-    const hit = Object.values(node).find((v) => typeof v === 'string' && v.trim().startsWith(';'));
+    const hit = Object.values(node).find((v) => typeof v === 'string' && (v.trim().startsWith(';') || /^(rplog|rpend)\b/i.test(v.trim())));
     if (hit) out.push({ text: hit.trim(), chain: [node, ...parents] });
     for (const v of Object.values(node)) if (v && typeof v === 'object') findMessages(v, [node, ...parents], out, depth + 1);
     return out;
@@ -6974,6 +6976,8 @@ function setupRpLog(ctx) {
         if (n || id) return { name: n ? String(n) : null, id: Number(id) || null };
       }
     }
+    const pair = Object.values(obj).find((v) => typeof v === 'string' && /^[A-Za-z0-9_]{3,20}:\d{3,}$/.test(v));
+    if (pair) return parsePl(pair);
     const n = Object.entries(obj).find(([k, v]) => /^(player|origin|sender|author|user)?_?(name|username)$/i.test(k) && typeof v === 'string' && nameRe.test(v));
     const id = Object.entries(obj).find(([k, v]) => /^(player|origin|sender|author|user)_?id$|^userid$/i.test(k) && Number(v));
     const loose = Object.entries(obj).find(([k, v]) => /player|origin|sender|author|speaker|user/i.test(k) && typeof v === 'string' && nameRe.test(v));
@@ -6988,8 +6992,9 @@ function setupRpLog(ctx) {
   const server = http.createServer((req, res) => {
     if (req.method !== 'POST') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
-      return res.end('LASRP Management is running.');
+      return res.end('LASRP Management is running. The ER:LC Event Webhook endpoint is working.');
     }
+    console.log(`[rplog] webhook request on ${clean(req.url, 60)}`);
     const chunks = [];
     let size = 0;
     req.on('data', (c) => {
@@ -7011,6 +7016,7 @@ function setupRpLog(ctx) {
         }
       }
       if (!ok) {
+        console.warn(`[rplog] webhook rejected: ${sig && ts ? 'signature does not match' : 'no signature headers'} (normal once when ER:LC tests the URL)`);
         res.writeHead(401, { 'Content-Type': 'text/plain' });
         return res.end('invalid signature');
       }
@@ -7034,12 +7040,16 @@ function setupRpLog(ctx) {
         return;
       }
       const found = findMessages(body);
-      if (payloadsLogged < 5 && found.some((f) => /^;\s*(rplog|rpend)\b/i.test(f.text))) {
+      const isRp = (t) => /^;?\s*(rplog|rpend)\b/i.test(t);
+      if (payloadsLogged < 10 || found.some((f) => isRp(f.text))) {
         payloadsLogged++;
-        console.log(`[rplog] webhook payload: ${raw.toString('utf8').slice(0, 800)}`);
+        console.log(`[rplog] webhook received: ${raw.toString('utf8').slice(0, 800)}`);
+      }
+      if (!found.some((f) => isRp(f.text)) && /rplog|rpend/i.test(raw.toString('utf8'))) {
+        console.warn('[rplog] webhook mentions rplog but the message field was not recognised. Send this log line to whoever set up the bot.');
       }
       for (const f of found) {
-        if (!/^;\s*(rplog|rpend)\b/i.test(f.text)) continue;
+        if (!isRp(f.text)) continue;
         let issuer = null;
         for (const o of f.chain) if ((issuer = playerFrom(o))) break;
         handle(f.text, issuer, 'webhook').catch((err) => console.error('[rplog]', err.message));
