@@ -107,7 +107,7 @@ const cfg = {
   kickBanLogChannelId: env('KICKBAN_LOG_CHANNEL_ID'),
   killLogChannelId: env('KILL_LOG_CHANNEL_ID'),
   joinLeaveLogChannelId: env('JOINLEAVE_LOG_CHANNEL_ID'),
-  logPollMs: Math.max(5, parseInt(env('LOG_POLL_SECONDS', '10'), 10) || 10) * 1000,
+  logPollMs: Math.max(2, parseInt(env('LOG_POLL_SECONDS', '5'), 10) || 5) * 1000,
 
 };
 
@@ -1147,8 +1147,9 @@ function fmtDur(ms) {
 function startLogWatcher() {
   let running = false;
   let lastErr = '';
+  let pauseUntil = 0;
   const tick = async () => {
-    if (running) return;
+    if (running || Date.now() < pauseUntil) return;
     running = true;
     try {
       let full;
@@ -1159,6 +1160,12 @@ function startLogWatcher() {
         if (err.status === 422 || err.code === 3002) {
           full = { players: [], staff: null, logs: { join: [], kill: [], command: [] } }; // server empty
         } else {
+          if (err.status === 429 || err.code === 4001) {
+            pauseUntil = Date.now() + 15_000; // rate limited: wait 15 seconds, then carry on
+            if (lastErr !== 'rate') console.warn('[watcher] ER:LC rate limit hit, pausing 15 seconds. If this keeps happening, raise LOG_POLL_SECONDS.');
+            lastErr = 'rate';
+            return;
+          }
           if (err.message !== lastErr) console.error(`[watcher] ${err.message}`);
           lastErr = err.message;
           return;
@@ -5578,9 +5585,14 @@ function setupErlcAuto(ctx) {
 
   const queue = [];
   let pumping = false;
-  function runCmd(command) {
+  // urgent = put it at the front of the line (used for replies to players, e.g. ;rplog)
+  function runCmd(command, urgent = false) {
     return new Promise((resolve) => {
-      queue.push({ command, resolve });
+      if (urgent) {
+        // keep urgent ones in the order they came, ahead of normal ones
+        const at = queue.findIndex((q) => !q.urgent);
+        queue.splice(at === -1 ? queue.length : at, 0, { command, resolve, urgent: true });
+      } else queue.push({ command, resolve });
       pump();
     });
   }
@@ -6527,7 +6539,7 @@ function setupRpLog(ctx) {
   const port = Number(process.env.PORT) || 3000;
 
   const list = () => (state.rplogs ||= []);
-  const run = (command) => (erlcRunCmd ? erlcRunCmd(command) : erlcCommand(command).catch((err) => console.error(`[rplog] "${command}" failed: ${err.message}`)));
+  const run = (command) => (erlcRunCmd ? erlcRunCmd(command, true) : erlcCommand(command).catch((err) => console.error(`[rplog] "${command}" failed: ${err.message}`)));
   const safe = (s, n = 60) => clean(s, n).replace(/[*_~|>#\\]/g, '');
   const lower = (s) => String(s || '').toLowerCase();
   const samePlayer = (a, b) => (a.id && b.id ? a.id === b.id : lower(a.name) === lower(b.name));
@@ -6687,14 +6699,22 @@ function setupRpLog(ctx) {
     const cmd = m[1].toLowerCase();
     const args = m[2].trim();
 
-    let full;
-    try {
-      full = await getFull(5_000);
-    } catch (err) {
-      if (err.status === 422 || err.code === 3002) full = { players: [], staff: null };
-      else return console.error(`[rplog] could not read the server: ${err.message}`);
-    }
-    const players = full.players;
+    const readServer = async (maxAge) => {
+      try {
+        return await getFull(maxAge);
+      } catch (err) {
+        if (err.status === 422 || err.code === 3002) return { players: [], staff: null };
+        console.error(`[rplog] could not read the server: ${err.message}`);
+        return null;
+      }
+    };
+    // the log watcher keeps a fresh player list, so use it straight away (no wait on ER:LC).
+    // Only ask ER:LC again if the sender is not in it (joined a few seconds ago).
+    const inList = (f) => f.players.some((p) => (issuer?.id && p.id === Number(issuer.id)) || (issuer?.name && lower(p.name) === lower(issuer.name)));
+    let full = await readServer(60_000);
+    if (!full) return;
+    if (!inList(full)) full = (await readServer(0)) || full;
+    let players = full.players;
 
     // who typed it
     issuer = { name: issuer?.name && issuer.name !== 'Unknown' ? String(issuer.name) : null, id: Number(issuer?.id) || null };
@@ -6749,7 +6769,15 @@ function setupRpLog(ctx) {
     if (!ms || ms < 60_000) return tell(`"${safe(durText, 20)}" is not a valid time. Use 30m, 1h or 1h30m.`);
     if (ms > maxMinutes * 60_000) return tell(`The longest roleplay you can log is ${fmtDur(maxMinutes * 60_000)}.`);
 
-    const target = ['me', 'self', 'myself'].includes(lower(who)) ? { p: issuerInGame } : findPlayer(players, who);
+    let target = ['me', 'self', 'myself'].includes(lower(who)) ? { p: issuerInGame } : findPlayer(players, who);
+    if (!target.p && !target.many) {
+      // not in the saved list: check ER:LC once more in case they just joined
+      const fresh = await readServer(0);
+      if (fresh) {
+        players = fresh.players;
+        target = findPlayer(players, who);
+      }
+    }
     if (target.many) return tell(`Several players match "${safe(who, 20)}": ${target.many.slice(0, 3).map((p) => p.name).join(', ')}. Type more of the name.`);
     if (!target.p) return tell(`No player named "${safe(who, 20)}" is in the server.`);
     const player = { name: target.p.name, id: target.p.id };
