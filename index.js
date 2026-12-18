@@ -7008,20 +7008,24 @@ function setupRpLog(ctx) {
       const sig = String(req.headers['x-signature-ed25519'] || '');
       const ts = String(req.headers['x-signature-timestamp'] || '');
       let ok = false;
-      if (prcKey && /^[0-9a-f]{128}$/i.test(sig) && /^\d{1,13}$/.test(ts)) {
+      if (prcKey && /^[0-9a-f]{128}$/i.test(sig.trim()) && ts && ts.length <= 40) {
         try {
-          ok = crypto.verify(null, Buffer.concat([Buffer.from(ts, 'utf8'), raw]), prcKey, Buffer.from(sig, 'hex'));
+          ok = crypto.verify(null, Buffer.concat([Buffer.from(ts, 'utf8'), raw]), prcKey, Buffer.from(sig.trim(), 'hex'));
         } catch {
           ok = false;
         }
       }
       if (!ok) {
-        console.warn(`[rplog] webhook rejected: ${sig && ts ? 'signature does not match' : 'no signature headers'} (normal once when ER:LC tests the URL)`);
+        console.warn(
+          `[rplog] webhook rejected: ${sig && ts ? 'signature does not match' : 'no signature headers'} ` +
+            `(signature ${sig.length} chars, timestamp "${clean(ts, 40)}", body ${raw.length} bytes, headers: ${Object.keys(req.headers).join(', ')}). Normal once when ER:LC tests the URL.`,
+        );
         res.writeHead(401, { 'Content-Type': 'text/plain' });
         return res.end('invalid signature');
       }
-      const tsSec = ts.length > 11 ? Number(ts) / 1000 : Number(ts);
-      if (Math.abs(Date.now() / 1000 - tsSec) > 900) {
+      const tsNum = Number(ts);
+      const tsSec = Number.isFinite(tsNum) ? (tsNum > 1e11 ? tsNum / 1000 : tsNum) : Date.parse(ts) / 1000;
+      if (Number.isFinite(tsSec) && Math.abs(Date.now() / 1000 - tsSec) > 900) {
         console.warn('[rplog] webhook ignored: timestamp too old');
         res.writeHead(401, { 'Content-Type': 'text/plain' });
         return res.end('stale timestamp');
